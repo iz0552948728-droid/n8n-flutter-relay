@@ -10,6 +10,7 @@
 // Старый сервис флага post не знает и проводит документ сам.
 const { takeTasks } = require('./queue');
 const { parse1cAnswer } = require('./answer');
+const { normalizeCp, contractorsLoadingBody, CpError } = require('./contractor');
 
 const TICK_MS = 5000;
 const CALL_TIMEOUT_MS = 60000;
@@ -18,6 +19,7 @@ const BACKOFF_MAX_MIN = 30;
 const ENDPOINTS = {
   post_document: 'hs/Purchases/Purchases_Loading',
 };
+const CONTRACTORS_PATH = 'hs/Contractors/Contractors_Loading';
 
 function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = fetch }) {
   const base1c = String(url || '').replace(/\/+$/, '');
@@ -27,8 +29,7 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
   let timer = null;
   let stopped = false;
 
-  async function call(publication, kind, payload) {
-    const path = ENDPOINTS[kind];
+  async function call(publication, path, payload) {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
     try {
@@ -78,6 +79,56 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
     if (r.rows[0]) onResult(r.rows[0], result);
   }
 
+  // Документы задания перед Purchases_Loading: контрагент из cp → contractorid.
+  // Новый контрагент заводится вызовом Contractors_Loading: 1С ищет его по ИНН+КПП,
+  // ИНН или наименованию, а не найдя — создаёт. Повтор задания найдёт того же.
+  // → { payload, created } | { fail, created } | { unreachable }
+  async function prepareDocuments(publication, payload) {
+    const docs = Array.isArray(payload) ? payload : [payload];
+    const created = { contractors: [] };
+    const known = new Map();      // ключ реквизитов → id, если в пакете один контрагент дважды
+    const out = [];
+    for (const doc of docs) {
+      if (!doc || typeof doc !== 'object' || !doc.cp) { out.push(doc); continue; }
+      const { cp: rawCp, ...rest } = doc;
+      let cp;
+      try { cp = normalizeCp(rawCp); } catch (e) {
+        if (e instanceof CpError) return { fail: { message: e.message, detail: 'проверка контрагента' }, created };
+        throw e;
+      }
+      if (cp.mode === 'existing') {
+        out.push({ ...rest, contractorid: cp.id });
+        continue;
+      }
+      if (cp.foreign) {
+        return { fail: { message: 'Иностранного контрагента база на старой связи не заводит: выберите его из 1С или заведите в 1С вручную',
+          detail: 'диспетчер http' }, created };
+      }
+      const key = [cp.inn, cp.kpp, cp.inn ? '' : cp.name_full.toLowerCase()].join('|');
+      let id = known.get(key);
+      if (!id) {
+        const a = parse1cAnswer(await call(publication, CONTRACTORS_PATH, contractorsLoadingBody(cp)));
+        if (a.unreachable) return { unreachable: a };
+        if (!a.ok || !a.document_id) {
+          return { fail: { message: 'Контрагент не заведён в 1С: ' + a.message, detail: a.detail,
+            answer_raw: a.raw }, created };
+        }
+        id = a.document_id;
+        known.set(key, id);
+        created.contractors.push({ id, inn: cp.inn, kpp: cp.kpp, name: cp.name_full,
+          action: /найден/i.test(a.raw) ? 'found' : 'created' });
+      }
+      out.push({
+        ...rest,
+        contractorid: id,
+        Title_CP: rest.Title_CP || cp.name_full,
+        INN_CP: rest.INN_CP || cp.inn,
+        KPP_CP: rest.KPP_CP || cp.kpp,
+      });
+    }
+    return { payload: Array.isArray(payload) ? out : out[0], created };
+  }
+
   async function runBase(baseId, publication) {
     if (busy.has(baseId) || stopped) return;
     busy.add(baseId);
@@ -91,10 +142,17 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
             message: `Задание вида «${task.kind}» выполняет только модуль 1С`, detail: 'диспетчер http' });
           continue;
         }
-        const resp = await call(publication, task.kind, task.payload);
+        const prep = await prepareDocuments(publication, task.payload);
+        if (prep.unreachable) { await postpone(task, prep.unreachable); break; }
+        if (prep.fail) {
+          await finish(task, { ok: false, transport: 'http', created: prep.created, ...prep.fail });
+          continue;
+        }
+        const resp = await call(publication, ENDPOINTS[task.kind], prep.payload);
         const a = parse1cAnswer(resp);
         if (a.unreachable) { await postpone(task, a); break; }  // база лежит — остальные подождут
         await finish(task, {
+          created: prep.created,
           ok: a.ok,
           document_id: a.document_id,
           number: a.number,
@@ -127,11 +185,12 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
   return {
     enabled: Boolean(base1c),
     start() {
-      if (!base1c) return;
+      if (!base1c || timer) return;
+      stopped = false;
       timer = setInterval(tick, TICK_MS);
       tick();
     },
-    stop() { stopped = true; if (timer) clearInterval(timer); },
+    stop() { stopped = true; if (timer) clearInterval(timer); timer = null; },
     // NOTIFY по базе: если она на http — не ждать следующего такта.
     wake(baseId) {
       const pub = httpBases.get(Number(baseId));

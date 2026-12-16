@@ -40,6 +40,7 @@ function readBody(req) {
 const n8nCalls = [];
 let oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"Документ успешно создан; id 11111111-2222-3333-4444-555555555555 number 0001-17"}' };
 const oneCCalls = [];
+let contractorReply = { status: 200, body: '{"response":200,"error":false,"message":"; id 98e00757-f878-11f1-aa4c-345a60698421 inn 7814146280 результат создан Успешно "}' };
 const pushed = [];
 let gw; let gwUrl; let srv; let n8n; let oneC;
 
@@ -52,8 +53,9 @@ test.before(async () => {
   });
   oneC = await listen(async (req, res) => {
     oneCCalls.push({ path: req.url, auth: req.headers.authorization, body: await readBody(req) });
-    res.writeHead(oneCReply.status, { 'Content-Type': 'application/json' });
-    res.end(oneCReply.body);
+    const reply = req.url.includes('Contractors_Loading') ? contractorReply : oneCReply;
+    res.writeHead(reply.status, { 'Content-Type': 'application/json' });
+    res.end(reply.body);
   });
 
   ids.user = Number(admin(`INSERT INTO "Users"(email) VALUES ('t@example.test') RETURNING id`));
@@ -102,9 +104,14 @@ async function call(method, path, body, who = mod, extra = {}) {
 }
 const task = (id) => admin(`SELECT row_to_json(t) FROM "1c_tasks" t WHERE id = ${id}`);
 const taskRow = (id) => JSON.parse(task(id));
-function addTask(baseId, orgId, { kind = 'post_document', user = true, minBuild = null } = {}) {
-  return Number(admin(`INSERT INTO "1c_tasks"(base_id, org_id, kind, payload, result_id, created_by, min_build)
-    VALUES (${baseId}, ${orgId}, '${kind}', '{"doc":"x"}', 77, ${user ? ids.user : 'NULL'}, ${minBuild ? `'${minBuild}'` : 'NULL'}) RETURNING id`));
+function addTask(baseId, orgId, { kind = 'post_document', user = true, minBuild = null, payload = { doc: 'x' } } = {}) {
+  const p = JSON.stringify(payload).replace(/'/g, "''");
+  return Number(admin(`INSERT INTO "1c_tasks"(base_id, org_id, kind, payload, result_id, created_by, min_build, context)
+    VALUES (${baseId}, ${orgId}, '${kind}', '${p}', 77, ${user ? ids.user : 'NULL'}, ${minBuild ? `'${minBuild}'` : 'NULL'}, '{"handler":"test"}') RETURNING id`));
+}
+async function waitStatus(id, not = ['new', 'taken']) {
+  for (let i = 0; i < 60 && not.includes(taskRow(id).status); i++) await sleep(100);
+  return taskRow(id);
 }
 
 // ── тесты ─────────────────────────────────────────────────────────────
@@ -330,6 +337,74 @@ test('диспетчер http: 1С не ответила → задание жд
   assert.equal(row.result.unreachable, 1);
   assert.equal(admin(`SELECT available_at > now() FROM "1c_tasks" WHERE id = ${id}`), 't');
   gw._dispatcher.stop();
+});
+
+test('диспетчер http: новый контрагент заводится в том же задании', async () => {
+  oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"; id 22222222-2222-3333-4444-555555555555 number 18 Успешно"}' };
+  oneCCalls.length = 0;
+  const doc = { doc: 'ПоступлениеНаРасчетныйСчет', number: '18',
+    cp: { mode: 'new', name: 'Ромашка, ООО', name_full: 'ООО «Ромашка»', inn: '7814146280', kpp: '781401001',
+      category: 'Юридическое лицо', account: '40702810000000000001', bik: '044030653' } };
+  const id = addTask(ids.baseH, ids.orgH, { payload: [doc] });
+  gw._dispatcher.start();
+  const row = await waitStatus(id);
+  assert.equal(row.status, 'done', JSON.stringify(row.result));
+  assert.equal(oneCCalls.length, 2);
+  assert.equal(oneCCalls[0].path, '/pubH/hs/Contractors/Contractors_Loading');
+  const cb = JSON.parse(oneCCalls[0].body)[0];
+  assert.deepEqual([cb.id, cb.inn, cb.kpp, cb.rchMainNumber, cb.rchMainBIK, cb.nameFull], ['', '7814146280', '781401001', '40702810000000000001', '044030653', 'ООО «Ромашка»']);
+  const sent = JSON.parse(oneCCalls[1].body)[0];
+  assert.equal(sent.contractorid, '98e00757-f878-11f1-aa4c-345a60698421');
+  assert.equal(sent.cp, undefined);
+  assert.equal(sent.INN_CP, '7814146280');
+  assert.deepEqual(row.result.created.contractors[0].action, 'created');
+  gw._dispatcher.stop();
+});
+
+test('диспетчер http: контрагент из 1С — без Contractors_Loading; ошибка заполнения — отказ до 1С', async () => {
+  oneCCalls.length = 0;
+  gw._dispatcher.start();
+  const id = addTask(ids.baseH, ids.orgH, { payload: [{ doc: 'x', contractorid: 'old', cp: { mode: 'existing', id: '33333333-2222-3333-4444-555555555555' } }] });
+  assert.equal((await waitStatus(id)).status, 'done');
+  assert.equal(oneCCalls.length, 1);
+  assert.equal(JSON.parse(oneCCalls[0].body)[0].contractorid, '33333333-2222-3333-4444-555555555555');
+
+  oneCCalls.length = 0;
+  const bad = addTask(ids.baseH, ids.orgH, { payload: [{ doc: 'x', cp: { mode: 'new', name_full: 'ИП Иванов', inn: '123', account: '40802810000000000001' } }] });
+  const row = await waitStatus(bad);
+  assert.equal(row.status, 'failed');
+  assert.match(row.result.message, /ИНН контрагента «123»/);
+  assert.equal(oneCCalls.length, 0);
+
+  contractorReply = { status: 200, body: '{"response":200,"error":true,"message":"; не заполнен ИНН, контрагент не найден по наименованию, создание пропущено результат не создан"}' };
+  const refused = addTask(ids.baseH, ids.orgH, { payload: [{ doc: 'x', cp: { mode: 'new', name_full: 'Неизвестный' } }] });
+  const r2 = await waitStatus(refused);
+  assert.equal(r2.status, 'failed');
+  assert.match(r2.result.message, /^Контрагент не заведён в 1С: /);
+  assert.equal(oneCCalls.length, 1);
+  gw._dispatcher.stop();
+});
+
+test('n8n/wait: ждёт результат и приём обработчиком; без ключа — 403', async () => {
+  const id = addTask(ids.baseA, ids.orgA);
+  const wait = (key, timeout = 5) => fetch(gwUrl + '/1c/n8n/wait', { method: 'POST',
+    headers: { 'X-Relay-Key': key }, body: JSON.stringify({ task_id: id, timeout }) });
+  assert.equal((await wait('nope')).status, 403);
+  const quick = await (await wait('rk', 0)).json();
+  assert.equal(quick.timed_out, true);
+  assert.equal(quick.status, 'new');
+  const t0 = Date.now();
+  const p = wait('rk', 10).then(r => r.json());
+  await sleep(300);
+  const got = await call('GET', '/1c/tasks?wait=0');
+  assert.deepEqual(got.body.tasks.map(t => t.id), [id]);
+  await call('POST', `/1c/tasks/${id}/result`, { ok: true, message: 'ok' });
+  const r = await p;
+  assert.ok(Date.now() - t0 < 4000);
+  assert.equal(r.status, 'done');
+  assert.equal(r.notified, true);
+  assert.equal(r.timed_out, false);
+  assert.equal(n8nCalls.at(-1).body.context.handler, 'test');
 });
 
 test('модуль у базы на http получает пустой список', async () => {

@@ -116,7 +116,7 @@ async function reapLeases(db) {
 // Результаты, о которых n8n ещё не знает.
 async function unnotified(db, limit = 50) {
   const r = await db.query(
-    `SELECT id AS task_id, base_id, org_id, kind, result_id, created_by, status, post, result,
+    `SELECT id AS task_id, base_id, org_id, kind, result_id, created_by, status, post, result, context,
             to_char(done_at, 'YYYY-MM-DD"T"HH24:MI:SS') AS done_at
        FROM "1c_tasks"
       WHERE status IN ('done', 'failed') AND notified_at IS NULL
@@ -141,6 +141,15 @@ async function hasUserTasks(db, baseId) {
   return r.rows[0].x;
 }
 
+// Состояние задания для n8n, который ждёт результат (POST /1c/n8n/wait).
+async function taskState(db, taskId) {
+  const r = await db.query(
+    `SELECT id AS task_id, status, result, (notified_at IS NOT NULL) AS notified, attempts,
+            to_char(done_at, 'YYYY-MM-DD"T"HH24:MI:SS') AS done_at
+       FROM "1c_tasks" WHERE id = $1`, [taskId]);
+  return r.rows[0] || null;
+}
+
 // Вид задания для модуля: то, что уходит в GET /1c/tasks.
 function taskForModule(t) {
   return {
@@ -156,5 +165,5 @@ function taskForModule(t) {
 
 module.exports = {
   createWaiters, takeTasks, saveResult, reapLeases, unnotified, markNotified, hasUserTasks,
-  taskForModule, compareBuild, LEASE_MINUTES, MAX_ATTEMPTS,
+  taskForModule, taskState, compareBuild, LEASE_MINUTES, MAX_ATTEMPTS,
 };

@@ -7,6 +7,7 @@
 //   HTTP_1C_URL, HTTP_1C_USER, HTTP_1C_PASSWORD — диспетчер http (1c/dispatcher.js)
 //   MIN_BUILD_1C                           — модуль старше этой сборки заданий не получает (426)
 //   N8N_BASE_URL, RELAY_KEY                — вебхуки n8n 1c-task-result и 1c-instance-alert
+const crypto = require('crypto');
 const { createDb } = require('./db');
 const { authenticate, issueSeq, pair } = require('./auth');
 const q = require('./queue');
@@ -20,6 +21,8 @@ const WAIT_MAX_S = 25;            // дольше держать GET /1c/tasks �
 const RECHECK_MS = 10000;         // во время ожидания перепроверять очередь (если NOTIFY потерялся)
 const BODY_MAX = 1024 * 1024;
 const OURS_SILENT_MIN = 5;
+const NOTIFY_GIVE_UP = 10;        // столько раз n8n отказал по одному результату — больше не шлём
+const N8N_WAIT_MAX_S = 55;
 
 function log(...a) { console.log('[1c]', ...a); }
 
@@ -48,6 +51,7 @@ function createGateway(opts = {}) {
 
   const db = opts.db || createDb(url, log);
   const waiters = q.createWaiters();
+  const taskWaiters = q.createWaiters();          // n8n ждёт результат задания
   const allowPair = rateLimiter(10, 60000);          // попыток кода с одного адреса в минуту
   const allowKey = rateLimiter(240, 60000);          // запросов одной базы в минуту
   const timers = [];
@@ -61,7 +65,7 @@ function createGateway(opts = {}) {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(15000),
     });
-    if (!r.ok) throw new Error(`n8n ${path}: HTTP ${r.status}`);
+    if (!r.ok) { const e = new Error(`n8n ${path}: HTTP ${r.status}`); e.status = r.status; throw e; }
   }
 
   function alert({ kind, base, instanceId, details }) {
@@ -78,8 +82,12 @@ function createGateway(opts = {}) {
     })();
   }
 
+  // Результаты → n8n. n8n недоступен или вебхук не включён (сеть, 404, 502–504) — ждём минуту.
+  // Обработчик падает на одном результате (500) — идём дальше, а после NOTIFY_GIVE_UP отказов
+  // этот результат больше не шлём: каждый вызов — запуск в n8n, их число ограничено.
   let notifying = false;
   let lastNotifyError = '';
+  const notifyFails = new Map();
   async function notifyResults() {
     if (notifying || stopped) return;
     notifying = true;
@@ -89,11 +97,24 @@ function createGateway(opts = {}) {
         try {
           await postN8n('1c-task-result', row);
           await q.markNotified(db, row.task_id);
+          notifyFails.delete(row.task_id);
+          taskWaiters.wake(row.task_id);
           lastNotifyError = '';
         } catch (e) {
-          if (e.message !== lastNotifyError) log(`результат не передан в n8n (ждут ${rows.length}):`, e.message);
-          lastNotifyError = e.message;
-          break; // n8n недоступен — повторим через минуту
+          const perTask = e.status >= 400 && e.status < 500 ? false : e.status >= 500 && ![502, 503, 504].includes(e.status);
+          if (!perTask) {
+            if (e.message !== lastNotifyError) log(`результаты не переданы в n8n (ждут ${rows.length}):`, e.message);
+            lastNotifyError = e.message;
+            break;
+          }
+          const n = (notifyFails.get(row.task_id) || 0) + 1;
+          notifyFails.set(row.task_id, n);
+          log(`n8n не принял результат задания ${row.task_id} (${n}/${NOTIFY_GIVE_UP}):`, e.message);
+          if (n >= NOTIFY_GIVE_UP) {
+            await q.markNotified(db, row.task_id);
+            notifyFails.delete(row.task_id);
+            log(`результат задания ${row.task_id} больше не передаётся в n8n — разобрать вручную`);
+          }
         }
       }
     } catch (e) {
@@ -105,6 +126,7 @@ function createGateway(opts = {}) {
 
   // Результат готов: в n8n (с повтором до успеха) и сразу в окно того, кто ставил задание.
   function onResult(row, result) {
+    taskWaiters.wake(row.id);
     if (row.created_by) {
       sendToUserId(row.created_by, {
         type: '1c_task_result',
@@ -270,11 +292,46 @@ function createGateway(opts = {}) {
     throw new HttpError(501, { error: 'not_implemented', message: 'выгрузка справочников — со второго этапа' });
   }
 
+  // POST /1c/n8n/wait {task_id, timeout}: n8n ждёт, пока задание закончится и обработчик
+  // результата (вебхук 1c-task-result) его примет. Ключ — X-Relay-Key, как у прочих вызовов n8n.
+  function relayKeyOk(req) {
+    const got = Buffer.from(String(req.headers['x-relay-key'] || ''));
+    const want = Buffer.from(relayKey);
+    return relayKey.length > 0 && got.length === want.length && crypto.timingSafeEqual(got, want);
+  }
+
+  async function routeN8nWait(req, res) {
+    if (!relayKeyOk(req)) throw new HttpError(403, { error: 'forbidden' });
+    const body = await readJson(req, 4096);
+    const taskId = Number(body.task_id);
+    if (!Number.isInteger(taskId) || taskId <= 0) throw err.badRequest('task_id is required');
+    const timeoutS = Math.min(N8N_WAIT_MAX_S, Math.max(0, Number(body.timeout) || 30));
+    const deadline = Date.now() + timeoutS * 1000;
+    let closed = false;
+    res.on('close', () => { if (!res.writableEnded) closed = true; });
+    for (;;) {
+      const st = await q.taskState(db, taskId);
+      if (!st) throw new HttpError(404, { error: 'task_not_found' });
+      const final = ['done', 'failed', 'cancelled'].includes(st.status);
+      const left = deadline - Date.now();
+      if ((final && st.notified) || left <= 0 || closed || stopped) {
+        if (!closed) send(res, 200, { ...st, final, timed_out: !(final && st.notified) });
+        return;
+      }
+      const w = taskWaiters.wait(taskId, Math.min(left, 2000));
+      const onClose = () => w.cancel();
+      res.once('close', onClose);
+      await w.promise;
+      res.off('close', onClose);
+    }
+  }
+
   async function handle(req, res) {
     const u = new URL(req.url, 'http://relay');
     const path = u.pathname.replace(/\/+$/, '');
     try {
       if (req.method === 'POST' && path === '/1c/pair') return await routePair(req, res);
+      if (req.method === 'POST' && path === '/1c/n8n/wait') return await routeN8nWait(req, res);
       if (req.method === 'POST' && path === '/1c/hello') return await routeHello(req, res);
       if (req.method === 'GET' && path === '/1c/tasks') return await routeTasks(req, res, u.searchParams);
       const m = /^\/1c\/tasks\/(\d{1,15})\/result$/.exec(path);
@@ -346,6 +403,7 @@ function createGateway(opts = {}) {
       timers.forEach(clearInterval);
       dispatcher.stop();
       waiters.wakeAll();
+      taskWaiters.wakeAll();
       await listener.stop();
       if (!opts.db) await db.end();
     },
