@@ -1,0 +1,445 @@
+// Тесты шлюза 1С на локальном PostgreSQL. Запуск: 1c/test/run.sh
+// (создаёт базу BUH_1c_test, заглушки и все миграции, затем node --test).
+// Нужны: PG_1C_URL (роль relay_1c) и ADMIN_PSQL — команда psql от владельца базы.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('http');
+const crypto = require('crypto');
+const { execFileSync } = require('child_process');
+const { createGateway } = require('..');
+const { parse1cAnswer } = require('../answer');
+const { compareBuild } = require('../queue');
+
+const URL_DB = process.env.PG_1C_URL;
+const ADMIN = (process.env.ADMIN_PSQL || '').split(' ').filter(Boolean);
+if (!URL_DB || !ADMIN.length) {
+  test('gateway', { skip: 'нужны PG_1C_URL и ADMIN_PSQL — запускать через 1c/test/run.sh' }, () => {});
+  return;
+}
+
+// SQL от владельца базы (заглушки "My Organizations" relay_1c менять не может).
+function admin(sql) {
+  return execFileSync(ADMIN[0], [...ADMIN.slice(1), '-v', 'ON_ERROR_STOP=1', '-qAt', '-c', sql],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+const sha = s => crypto.createHash('sha256').update(s).digest('hex');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const fp = () => crypto.randomBytes(32).toString('hex');
+
+function listen(handler) {
+  return new Promise(resolve => {
+    const s = http.createServer(handler);
+    s.listen(0, '127.0.0.1', () => resolve({ server: s, url: `http://127.0.0.1:${s.address().port}` }));
+  });
+}
+function readBody(req) {
+  return new Promise(r => { let b = ''; req.on('data', d => { b += d; }); req.on('end', () => r(b)); });
+}
+
+// ── окружение теста ───────────────────────────────────────────────────
+const n8nCalls = [];
+let oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"Документ успешно создан; id 11111111-2222-3333-4444-555555555555 number 0001-17"}' };
+const oneCCalls = [];
+let contractorReply = { status: 200, body: '{"response":200,"error":false,"message":"; id 98e00757-f878-11f1-aa4c-345a60698421 inn 7814146280 результат создан Успешно "}' };
+const pushed = [];
+let gw; let gwUrl; let srv; let n8n; let oneC;
+
+const ids = {};
+
+test.before(async () => {
+  n8n = await listen(async (req, res) => {
+    n8nCalls.push({ path: req.url, key: req.headers['x-relay-key'], body: JSON.parse(await readBody(req)) });
+    res.end('{}');
+  });
+  oneC = await listen(async (req, res) => {
+    oneCCalls.push({ path: req.url, auth: req.headers.authorization, body: await readBody(req) });
+    const reply = req.url.includes('Contractors_Loading') ? contractorReply : oneCReply;
+    res.writeHead(reply.status, { 'Content-Type': 'application/json' });
+    res.end(reply.body);
+  });
+
+  ids.user = Number(admin(`INSERT INTO "Users"(email) VALUES ('t@example.test') RETURNING id`));
+  ids.baseA = Number(admin(`INSERT INTO "1c_bases"(title, hosting, transport) VALUES ('База А', 'ours', 'module') RETURNING id`));
+  ids.baseH = Number(admin(`INSERT INTO "1c_bases"(title, hosting, transport, publication) VALUES ('База H', 'ours', 'http', 'pubH') RETURNING id`));
+  ids.orgA = Number(admin(`INSERT INTO "My Organizations"("Title_ORG","INN_ORG","KPP_ORG", base_id) VALUES ('ООО А','7700000001','770001001', ${ids.baseA}) RETURNING "ID"`));
+  ids.orgA2 = Number(admin(`INSERT INTO "My Organizations"("Title_ORG","INN_ORG", base_id) VALUES ('ИП Б','770000000002', ${ids.baseA}) RETURNING "ID"`));
+  ids.orgH = Number(admin(`INSERT INTO "My Organizations"("Title_ORG","INN_ORG", base_id) VALUES ('ООО H','7700000003', ${ids.baseH}) RETURNING "ID"`));
+  admin(`INSERT INTO "1c_pair_codes"(code_hash, base_id, created_by, expires_at)
+         VALUES ('${sha('ABCD1234')}', ${ids.baseA}, ${ids.user}, now() + interval '10 minutes'),
+                ('${sha('OLDCODE1')}', ${ids.baseA}, ${ids.user}, now() - interval '1 minute')`);
+
+  gw = createGateway({
+    env: {
+      PG_1C_URL: URL_DB,
+      HTTP_1C_URL: oneC.url, HTTP_1C_USER: 'u', HTTP_1C_PASSWORD: 'p',
+      N8N_BASE_URL: n8n.url, RELAY_KEY: 'rk', MIN_BUILD_1C: '1.0.2',
+    },
+    sendToUserId: (uid, payload) => { pushed.push({ uid, payload }); return []; },
+    noTimers: true,
+  });
+  srv = await listen((req, res) => gw.handle(req, res));
+  gwUrl = srv.url;
+  for (let i = 0; i < 50 && gw.health() !== 'ok'; i++) await sleep(100);
+});
+
+test.after(async () => {
+  await gw.stop();
+  for (const s of [srv, n8n, oneC]) s.server.close();
+});
+
+// Модуль: ключ, установка и счётчик.
+const mod = { guid: crypto.randomUUID(), fp: fp(), key: null, seq: 0, build: '1.0.3' };
+async function call(method, path, body, who = mod, extra = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (who.key) {
+    Object.assign(headers, {
+      Authorization: `Bearer ${who.key}`, 'X-1C-Instance': who.guid,
+      'X-1C-Fingerprint': who.fp, 'X-1C-Seq': String(who.seq), 'X-1C-Build': who.build,
+    });
+  }
+  const r = await fetch(gwUrl + path, { method, headers, body: body ? JSON.stringify(body) : undefined, ...extra });
+  const json = await r.json();
+  if (r.ok && json.next_seq != null && who.key) who.seq = json.next_seq;
+  return { status: r.status, body: json };
+}
+const task = (id) => admin(`SELECT row_to_json(t) FROM "1c_tasks" t WHERE id = ${id}`);
+const taskRow = (id) => JSON.parse(task(id));
+function addTask(baseId, orgId, { kind = 'post_document', user = true, minBuild = null, payload = { doc: 'x' } } = {}) {
+  const p = JSON.stringify(payload).replace(/'/g, "''");
+  return Number(admin(`INSERT INTO "1c_tasks"(base_id, org_id, kind, payload, result_id, created_by, min_build, context)
+    VALUES (${baseId}, ${orgId}, '${kind}', '${p}', 77, ${user ? ids.user : 'NULL'}, ${minBuild ? `'${minBuild}'` : 'NULL'}, '{"handler":"test"}') RETURNING id`));
+}
+async function waitStatus(id, not = ['new', 'taken']) {
+  for (let i = 0; i < 60 && not.includes(taskRow(id).status); i++) await sleep(100);
+  return taskRow(id);
+}
+
+// ── тесты ─────────────────────────────────────────────────────────────
+test('без ключа и с чужим ключом — 401', async () => {
+  const r = await call('POST', '/1c/hello', {}, { key: null });
+  assert.equal(r.status, 401);
+  const r2 = await call('POST', '/1c/hello', {}, { ...mod, key: 'k1_wrong' });
+  assert.equal(r2.status, 401);
+  assert.equal(r2.body.error, 'bad_key');
+});
+
+test('pair: просроченный и неверный код — 400, верный — ключ, повторно — 400', async () => {
+  const body = { instance_guid: mod.guid, fingerprint: mod.fp, details: { computer: 'PC1' } };
+  assert.equal((await call('POST', '/1c/pair', { ...body, code: 'OLDCODE1' })).body.error, 'bad_code');
+  assert.equal((await call('POST', '/1c/pair', { ...body, code: 'nope' })).status, 400);
+  const ok = await call('POST', '/1c/pair', { ...body, code: 'abcd-1234' });
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.match(ok.body.key, /^k1_[A-Za-z0-9_-]{43}$/);
+  assert.equal(ok.body.next_seq, 0);
+  mod.key = ok.body.key; mod.seq = 0;
+  assert.equal((await call('POST', '/1c/pair', { ...body, code: 'ABCD1234' })).status, 400);
+  assert.equal(admin(`SELECT count(*) FROM "1c_instances" WHERE base_id = ${ids.baseA} AND status = 'active'`), '1');
+});
+
+test('hello: организации по ИНН/КПП, seq растёт, отставание на шаг прощается', async () => {
+  const r = await call('POST', '/1c/hello', {
+    build: '1.0.3', platform: '8.3.25.1445', file_mode: true,
+    orgs: [{ inn: '7700000001', kpp: '770001001' }, { inn: '770000000002' }, { inn: '7700000003' }, { inn: '7700000001', kpp: '999' }],
+  });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.orgs.map(o => o.org_id), [ids.orgA, ids.orgA2]); // H — чужая база, КПП 999 — не та
+  assert.equal(r.body.state, 'active');
+  assert.equal(r.body.active, false);
+  assert.equal(r.body.update_required, false);
+  assert.equal(r.body.next_seq, 1);
+  assert.equal(admin(`SELECT module_build || ' ' || platform || ' ' || file_mode FROM "1c_bases" WHERE id = ${ids.baseA}`), '1.0.3 8.3.25.1445 true');
+  // Ответ потерялся: модуль повторяет со старым seq.
+  mod.seq = 0;
+  const again = await call('POST', '/1c/hello', {});
+  assert.equal(again.status, 200);
+  assert.equal(again.body.next_seq, 2);
+});
+
+test('tasks: длинный опрос просыпается от NOTIFY и выдаёт задание', async () => {
+  const t0 = Date.now();
+  const p = call('GET', '/1c/tasks?wait=10');
+  await sleep(300);
+  const id = addTask(ids.baseA, ids.orgA);
+  const r = await p;
+  assert.equal(r.status, 200);
+  assert.ok(Date.now() - t0 < 4000, 'ответ не дождался NOTIFY');
+  assert.equal(r.body.tasks.length, 1);
+  const t = r.body.tasks[0];
+  assert.equal(t.id, id);
+  assert.equal(t.org_inn, '7700000001');
+  assert.ok(t.lease_seconds > 290 && t.lease_seconds <= 300);
+  assert.deepEqual(t.payload, { doc: 'x' });
+  assert.equal(r.body.active, true); // есть незакрытое задание человека
+  ids.taskA = id;
+  assert.equal(taskRow(id).status, 'taken');
+});
+
+test('result: сохраняется, уходит в окно и в n8n; повтор — ignored', async () => {
+  n8nCalls.length = 0; pushed.length = 0;
+  const r = await call('POST', `/1c/tasks/${ids.taskA}/result`, { ok: true, document_id: 'd1', number: '17', posted: true, message: 'Записан' });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.ignored, false);
+  const row = taskRow(ids.taskA);
+  assert.equal(row.status, 'done');
+  assert.equal(row.result.transport, 'module');
+  assert.equal(pushed[0].uid, ids.user);
+  assert.equal(pushed[0].payload.type, '1c_task_result');
+  assert.equal(pushed[0].payload.result_id, 77);
+  for (let i = 0; i < 30 && !n8nCalls.length; i++) await sleep(100);
+  assert.equal(n8nCalls[0].path, '/webhook/1c-task-result');
+  assert.equal(n8nCalls[0].key, 'rk');
+  assert.equal(n8nCalls[0].body.task_id, ids.taskA);
+  for (let i = 0; i < 30 && !taskRow(ids.taskA).notified_at; i++) await sleep(100);
+  assert.ok(taskRow(ids.taskA).notified_at);
+
+  const again = await call('POST', `/1c/tasks/${ids.taskA}/result`, { ok: false });
+  assert.equal(again.status, 200);
+  assert.equal(again.body.ignored, true);
+  assert.equal(taskRow(ids.taskA).status, 'done');
+  assert.equal((await call('POST', '/1c/tasks/999999/result', { ok: true })).status, 404);
+  assert.equal((await call('POST', `/1c/tasks/${ids.taskA}/result`, { ok: 'yes' })).status, 400);
+});
+
+test('tasks: задание для новой сборки старой не выдаётся; сборка ниже MIN_BUILD_1C — 426', async () => {
+  const id = addTask(ids.baseA, ids.orgA, { minBuild: '1.0.10', user: false });
+  const r = await call('GET', '/1c/tasks?wait=0');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.tasks.length, 0);       // 1.0.3 < 1.0.10
+  mod.build = '1.0.10';
+  const r2 = await call('GET', '/1c/tasks?wait=0');
+  assert.deepEqual(r2.body.tasks.map(t => t.id), [id]);
+  await call('POST', `/1c/tasks/${id}/result`, { ok: true });
+  mod.build = '1.0.1';
+  const old = await call('GET', '/1c/tasks?wait=0');
+  assert.equal(old.status, 426);
+  assert.equal(old.body.min_build, '1.0.2');
+  mod.build = '1.0.3';
+});
+
+test('активная база: presence будит длинный опрос и даёт active: true', async () => {
+  const t0 = Date.now();
+  const p = call('GET', '/1c/tasks?wait=10');
+  await sleep(300);
+  gw.presence({ visible: true, active_org_id: ids.orgA2 });
+  const r = await p;
+  assert.ok(Date.now() - t0 < 3000, 'опрос не проснулся от presence');
+  assert.equal(r.body.active, true);
+  assert.equal(r.body.tasks.length, 0);
+  await sleep(200);
+  assert.equal(admin(`SELECT active_until > now() FROM "1c_bases" WHERE id = ${ids.baseA}`), 't');
+});
+
+test('обрыв длинного опроса: взятое задание возвращается в очередь', async () => {
+  const ctrl = new AbortController();
+  const p = call('GET', '/1c/tasks?wait=10', null, mod, { signal: ctrl.signal }).catch(e => e);
+  await sleep(300);
+  ctrl.abort();
+  await p;
+  await sleep(200);
+  const id = addTask(ids.baseA, ids.orgA, { user: false });
+  await sleep(800);
+  assert.equal(taskRow(id).status, 'new');
+  ids.taskB = id;
+});
+
+test('аренда истекла: задание снова new, после 5 попыток — failed', async () => {
+  const r = await call('GET', '/1c/tasks?wait=0');
+  assert.deepEqual(r.body.tasks.map(t => t.id), [ids.taskB]);
+  admin(`UPDATE "1c_tasks" SET lease_until = now() - interval '1 second' WHERE id = ${ids.taskB}`);
+  await gw._minute();
+  let row = taskRow(ids.taskB);
+  assert.equal(row.status, 'new');
+  assert.equal(row.attempts, 1);
+  admin(`UPDATE "1c_tasks" SET status = 'taken', attempts = 4, lease_until = now() - interval '1 second' WHERE id = ${ids.taskB}`);
+  await gw._minute();
+  row = taskRow(ids.taskB);
+  assert.equal(row.status, 'failed');
+  assert.match(row.result.message, /5 попыток/);
+});
+
+test('копия: другая установка с тем же ключом — 409 moved_or_copied и тревога', async () => {
+  n8nCalls.length = 0;
+  const copy = { ...mod, guid: crypto.randomUUID(), fp: fp() };
+  const r = await call('POST', '/1c/hello', { details: { computer: 'PC2' } }, copy);
+  assert.equal(r.status, 409);
+  assert.equal(r.body.reason, 'moved_or_copied');
+  for (let i = 0; i < 30 && !n8nCalls.length; i++) await sleep(100);
+  assert.equal(n8nCalls[0].path, '/webhook/1c-instance-alert');
+  assert.equal(n8nCalls[0].body.kind, 'pending');
+  assert.equal(admin(`SELECT status FROM "1c_instances" WHERE instance_guid = '${copy.guid}'`), 'pending');
+  // Повтор той же копии — без новой тревоги.
+  n8nCalls.length = 0;
+  assert.equal((await call('POST', '/1c/hello', {}, copy)).status, 409);
+  await sleep(300);
+  assert.equal(n8nCalls.length, 0);
+  // Действующая установка работает дальше.
+  assert.equal((await call('POST', '/1c/hello', {})).status, 200);
+});
+
+test('seq разошёлся (восстановили из копии): 409, база на паузе, tasks — 423', async () => {
+  n8nCalls.length = 0;
+  const saved = mod.seq;
+  mod.seq = saved + 5;
+  const r = await call('POST', '/1c/hello', {});
+  assert.equal(r.status, 409);
+  assert.equal(r.body.reason, 'seq_mismatch');
+  assert.equal(admin(`SELECT state FROM "1c_bases" WHERE id = ${ids.baseA}`), 'paused');
+  for (let i = 0; i < 30 && !n8nCalls.length; i++) await sleep(100);
+  assert.equal(n8nCalls[0].body.kind, 'seq_mismatch');
+  mod.seq = saved;
+  const h = await call('POST', '/1c/hello', {});
+  assert.equal(h.status, 200);
+  assert.equal(h.body.state, 'paused');
+  const t = await call('GET', '/1c/tasks?wait=0');
+  assert.equal(t.status, 423);
+  assert.equal(t.body.error, 'base_paused');
+  admin(`UPDATE "1c_bases" SET state = 'active' WHERE id = ${ids.baseA}`);
+});
+
+test('диспетчер http: успех → done, ответ 1С разобран', async () => {
+  pushed.length = 0;
+  oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"Документ успешно создан; id 11111111-2222-3333-4444-555555555555 number 0001-17"}' };
+  const id = addTask(ids.baseH, ids.orgH);
+  gw._dispatcher.start();
+  for (let i = 0; i < 50 && taskRow(id).status !== 'done'; i++) await sleep(100);
+  const row = taskRow(id);
+  assert.equal(row.status, 'done');
+  assert.equal(row.result.document_id, '11111111-2222-3333-4444-555555555555');
+  assert.equal(row.result.number, '0001-17');
+  assert.equal(row.result.transport, 'http');
+  assert.equal(row.taken_by, null);
+  const c = oneCCalls.at(-1);
+  assert.equal(c.path, '/pubH/hs/Purchases/Purchases_Loading');
+  assert.equal(c.auth, 'Basic ' + Buffer.from('u:p').toString('base64'));
+  assert.deepEqual(JSON.parse(c.body), { doc: 'x' });
+  assert.equal(pushed[0].payload.ok, true);
+});
+
+test('диспетчер http: отказ 1С → failed с человеческим текстом', async () => {
+  oneCReply = { status: 200, body: JSON.stringify({ response: 400, error: true, message: '; id 00000000-0000-0000-0000-000000000000 number 8 результат не создан Ошибка при заполнении: {II HTTPСервис.II_Purchases.Модуль(4518)}: Не найден контрагент' }) };
+  const id = addTask(ids.baseH, ids.orgH);
+  gw._dispatcher.wake(ids.baseH);
+  for (let i = 0; i < 50 && taskRow(id).status === 'new'; i++) await sleep(100);
+  for (let i = 0; i < 20 && taskRow(id).status === 'taken'; i++) await sleep(100);
+  const row = taskRow(id);
+  assert.equal(row.status, 'failed');
+  assert.equal(row.result.message, 'Не найден контрагент');
+  assert.equal(row.result.document_id, null);
+});
+
+test('диспетчер http: 1С не ответила → задание ждёт, не failed', async () => {
+  oneCReply = { status: 503, body: '<html>busy</html>' };
+  const id = addTask(ids.baseH, ids.orgH);
+  gw._dispatcher.wake(ids.baseH);
+  for (let i = 0; i < 50 && !(taskRow(id).result || {}).unreachable; i++) await sleep(100);
+  const row = taskRow(id);
+  assert.equal(row.status, 'new');
+  assert.equal(row.result.unreachable, 1);
+  assert.equal(admin(`SELECT available_at > now() FROM "1c_tasks" WHERE id = ${id}`), 't');
+  gw._dispatcher.stop();
+});
+
+test('диспетчер http: новый контрагент заводится в том же задании', async () => {
+  oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"; id 22222222-2222-3333-4444-555555555555 number 18 Успешно"}' };
+  oneCCalls.length = 0;
+  const doc = { doc: 'ПоступлениеНаРасчетныйСчет', number: '18',
+    cp: { mode: 'new', name: 'Ромашка, ООО', name_full: 'ООО «Ромашка»', inn: '7814146280', kpp: '781401001',
+      category: 'Юридическое лицо', account: '40702810000000000001', bik: '044030653' } };
+  const id = addTask(ids.baseH, ids.orgH, { payload: [doc] });
+  gw._dispatcher.start();
+  const row = await waitStatus(id);
+  assert.equal(row.status, 'done', JSON.stringify(row.result));
+  assert.equal(oneCCalls.length, 2);
+  assert.equal(oneCCalls[0].path, '/pubH/hs/Contractors/Contractors_Loading');
+  const cb = JSON.parse(oneCCalls[0].body)[0];
+  assert.deepEqual([cb.id, cb.inn, cb.kpp, cb.rchMainNumber, cb.rchMainBIK, cb.nameFull], ['', '7814146280', '781401001', '40702810000000000001', '044030653', 'ООО «Ромашка»']);
+  const sent = JSON.parse(oneCCalls[1].body)[0];
+  assert.equal(sent.contractorid, '98e00757-f878-11f1-aa4c-345a60698421');
+  assert.equal(sent.cp, undefined);
+  assert.equal(sent.INN_CP, '7814146280');
+  assert.deepEqual(row.result.created.contractors[0].action, 'created');
+  gw._dispatcher.stop();
+});
+
+test('диспетчер http: контрагент из 1С — без Contractors_Loading; ошибка заполнения — отказ до 1С', async () => {
+  oneCCalls.length = 0;
+  gw._dispatcher.start();
+  const id = addTask(ids.baseH, ids.orgH, { payload: [{ doc: 'x', contractorid: 'old', cp: { mode: 'existing', id: '33333333-2222-3333-4444-555555555555' } }] });
+  assert.equal((await waitStatus(id)).status, 'done');
+  assert.equal(oneCCalls.length, 1);
+  assert.equal(JSON.parse(oneCCalls[0].body)[0].contractorid, '33333333-2222-3333-4444-555555555555');
+
+  oneCCalls.length = 0;
+  const bad = addTask(ids.baseH, ids.orgH, { payload: [{ doc: 'x', cp: { mode: 'new', name_full: 'ИП Иванов', inn: '123', account: '40802810000000000001' } }] });
+  const row = await waitStatus(bad);
+  assert.equal(row.status, 'failed');
+  assert.match(row.result.message, /ИНН контрагента «123»/);
+  assert.equal(oneCCalls.length, 0);
+
+  contractorReply = { status: 200, body: '{"response":200,"error":true,"message":"; не заполнен ИНН, контрагент не найден по наименованию, создание пропущено результат не создан"}' };
+  const refused = addTask(ids.baseH, ids.orgH, { payload: [{ doc: 'x', cp: { mode: 'new', name_full: 'Неизвестный' } }] });
+  const r2 = await waitStatus(refused);
+  assert.equal(r2.status, 'failed');
+  assert.match(r2.result.message, /^Контрагент не заведён в 1С: /);
+  assert.equal(oneCCalls.length, 1);
+  gw._dispatcher.stop();
+});
+
+test('n8n/wait: ждёт результат и приём обработчиком; без ключа — 403', async () => {
+  const id = addTask(ids.baseA, ids.orgA);
+  const wait = (key, timeout = 5) => fetch(gwUrl + '/1c/n8n/wait', { method: 'POST',
+    headers: { 'X-Relay-Key': key }, body: JSON.stringify({ task_id: id, timeout }) });
+  assert.equal((await wait('nope')).status, 403);
+  const quick = await (await wait('rk', 0)).json();
+  assert.equal(quick.timed_out, true);
+  assert.equal(quick.status, 'new');
+  const t0 = Date.now();
+  const p = wait('rk', 10).then(r => r.json());
+  await sleep(300);
+  const got = await call('GET', '/1c/tasks?wait=0');
+  assert.deepEqual(got.body.tasks.map(t => t.id), [id]);
+  await call('POST', `/1c/tasks/${id}/result`, { ok: true, message: 'ok' });
+  const r = await p;
+  assert.ok(Date.now() - t0 < 4000);
+  assert.equal(r.status, 'done');
+  assert.equal(r.notified, true);
+  assert.equal(r.timed_out, false);
+  assert.equal(n8nCalls.at(-1).body.context.handler, 'test');
+});
+
+test('модуль у базы на http получает пустой список', async () => {
+  // Отдельная установка базы H: привязка через код.
+  admin(`INSERT INTO "1c_pair_codes"(code_hash, base_id, created_by, expires_at)
+         VALUES ('${sha('HHHH0000')}', ${ids.baseH}, ${ids.user}, now() + interval '10 minutes')`);
+  const m = { guid: crypto.randomUUID(), fp: fp(), key: null, seq: 0, build: '1.0.3' };
+  const p = await call('POST', '/1c/pair', { code: 'HHHH0000', instance_guid: m.guid, fingerprint: m.fp }, m);
+  m.key = p.body.key;
+  const r = await call('GET', '/1c/tasks?wait=0', null, m);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.tasks.length, 0);
+});
+
+test('sync — 501, неизвестный путь — 404, большое тело — 413', async () => {
+  assert.equal((await call('POST', '/1c/sync', {})).status, 501);
+  assert.equal((await call('GET', '/1c/whatever')).status, 404);
+  const big = await fetch(gwUrl + '/1c/pair', { method: 'POST', body: 'x'.repeat(1024 * 1024 + 10) });
+  assert.equal(big.status, 413);
+});
+
+// ── без базы ──────────────────────────────────────────────────────────
+test('разбор ответа 1С', () => {
+  assert.equal(parse1cAnswer({ status: 0, netError: 'ECONNRESET' }).unreachable, true);
+  assert.equal(parse1cAnswer({ status: 504, text: '' }).unreachable, true);
+  const nginx = parse1cAnswer({ status: 200, text: '<html>ok</html>' });
+  assert.equal(nginx.ok, false);
+  assert.equal(nginx.message, '1С вернула страницу вместо ответа (HTTP 200)');
+  const quoted = parse1cAnswer({ status: 200, text: JSON.stringify(JSON.stringify({ message: 'успешно создан' })) });
+  assert.equal(quoted.ok, true);
+  assert.equal(parse1cAnswer({ status: 500, text: '{"message":"успешно"}' }).ok, false);
+});
+
+test('сравнение сборок', () => {
+  assert.equal(compareBuild('1.0.10', '1.0.9'), 1);
+  assert.equal(compareBuild('1.2', '1.2.0'), 0);
+  assert.equal(compareBuild('', '1'), -1);
+});
