@@ -58,7 +58,8 @@ Relay подключается к базе `BUH` отдельной ролью `
 | --- | --- | --- |
 | `1c/sql/001_tables.sql` | таблицы `1c_*`, колонки в `"My Organizations"` и `"Results"` | выполнен 16.12.2026 |
 | `1c/sql/002_relay_role.sql` | роль `relay_1c` и её права | выполнить |
-| `1c/sql/003_tasks_post_notified.sql` | в `"1c_tasks"`: `post` (провести документ) и `notified_at` (n8n знает о результате) | выполнить |
+| `1c/sql/003_tasks_post_notified.sql` | в `"1c_tasks"`: `post` (провести документ), `notified_at` (n8n знает о результате), `context` (что n8n сделает с результатом) | выполнить |
+| `1c/sql/004_bases_from_links.sql` | заводит в `"1c_bases"` по базе на каждую публикацию из `"Contractors_Link"` (`hosting = 'ours'`, `transport = 'http'`) и проставляет `"My Organizations".base_id`; в конце проверочный SELECT | выполнить после 003 |
 
 Все миграции можно запускать повторно. Откат — в комментариях в конце файла.
 
@@ -92,6 +93,21 @@ Relay подключается к базе `BUH` отдельной ролью `
 
 База на `http` получает от `GET /1c/tasks` пустой список: её задания выполняет диспетчер. Он вызывает `<HTTP_1C_URL>/<publication>/hs/Purchases/Purchases_Loading` с тем же телом и заголовками, что узел «Post to 1C» в n8n, и разбирает ответ по правилам «Check 1C Answer». Пока что только `post_document`; задания других видов он закрывает как `failed`. 1С не ответила (502, 503, 504, обрыв, таймаут 60 с) — задание ждёт 1, 2, 4 … 30 минут и не считается отказом.
 
+**Контрагент в документе.** Документ `post_document` несёт контрагента в поле `cp` (`1c/contractor.js`):
+
+```json
+"cp": { "mode": "existing" | "new", "id": "<GUID для existing>", "name": "…", "name_full": "…",
+        "inn": "…", "kpp": "…", "category": "Юридическое лицо", "account": "…", "bik": "…",
+        "foreign": null | { "country": "…", "reg_number": "…" } }
+```
+
+Модуль 1С сам находит или заводит контрагента в транзакции документа. Для базы на `http` диспетчер делает то же двумя вызовами в одном задании:
+
+- `existing` — `contractorid = cp.id`, `cp` из документа убирается, дальше `Purchases_Loading`;
+- `new` — сначала проверка заполнения (полное наименование обязательно; ИНН 10 или 12 цифр; КПП 9 цифр и только при ИНН из 10; счёт 20 цифр и БИК 9 цифр только вместе), затем `<HTTP_1C_URL>/<publication>/hs/Contractors/Contractors_Loading` с телом, как у узла HTTP Request3 в Paul's 1. GUID из ответа (`id <guid>`) идёт в `contractorid`, пустые `Title_CP`, `INN_CP`, `KPP_CP` заполняются из `cp`, контрагент записывается в `result.created.contractors` с `action` `found` или `created`;
+- иностранец с `new` — отказ: нынешний `Contractors_Loading` его не заводит;
+- ошибка заполнения или отказ `Contractors_Loading` — задание `failed` с текстом «Контрагент не заведён в 1С: …», до `Purchases_Loading` дело не доходит; 1С не ответила — задание ждёт, как выше.
+
 ## Связь с приложением и n8n
 
 **Приложение → relay.** В сообщение `presence` добавляется `active_org_id` — организация, открытая в окне, пока окно на экране и пользователь что-то делал последние 5 минут. Каждое такое сообщение продлевает активность базы этой организации на 2 минуты. Relay не проверяет, есть ли у пользователя доступ к организации: чужой `active_org_id` только ускорит опрос модуля той базы.
@@ -105,12 +121,24 @@ Relay подключается к базе `BUH` отдельной ролью `
 
 **Relay → n8n.** Оба вебхука с заголовком `X-Relay-Key`:
 
-- `POST /webhook/1c-task-result` — каждый законченный результат: `{task_id, base_id, org_id, kind, result_id, created_by, status, post, result, done_at}`. Relay повторяет раз в минуту, пока n8n не ответит 2xx, и отмечает `notified_at`. Обработчик в n8n должен спокойно принимать повтор того же `task_id`.
+- `POST /webhook/1c-task-result` — каждый законченный результат: `{task_id, base_id, org_id, kind, result_id, created_by, status, post, context, result, done_at}`. `context` — то, что n8n положил в задание при постановке (например, `{handler: "credit_split", …}`). Relay повторяет раз в минуту, пока n8n не ответит 2xx, и отмечает `notified_at`. Обработчик в n8n должен спокойно принимать повтор того же `task_id`. Сеть, 4xx, 502–504 — повтор в следующую минуту для всех. Другой 5xx на одном результате — relay идёт к следующему, а после 10 отказов по этому результату отмечает его `notified_at` и пишет в журнал, чтобы не тратить запуски n8n.
 - `POST /webhook/1c-instance-alert` — тревога для суперадмина: `{kind, base_id, base_title, hosting, instance_id, details}`, где `kind` — `pending` (новая установка или копия ждёт решения), `seq_mismatch` (база поставлена на паузу) или `silent` (наша база на модуле молчит больше 5 минут).
+
+**n8n → relay.** `POST /1c/n8n/wait` с заголовком `X-Relay-Key` и телом `{task_id, timeout}` (секунды, по умолчанию 30, не больше 55) ждёт, пока задание закончится и обработчик результата в n8n его примет (`notified_at`). Ответ: `{task_id, status, result, notified, attempts, done_at, final, timed_out}`. Так копия Credit Posting v2 отвечает приложению в прежней форме, пока приложение не научилось ждать само.
+
+**Воркфлоу n8n (проект BUH 1C, 16.12.2026, не опубликованы):**
+
+| Воркфлоу | id | Что делает |
+| --- | --- | --- |
+| BUH 1C — 1С: поставить задание | `FNjam1sG7RfMGA60` | подворкфлоу: проверка, `INSERT INTO "1c_tasks"` одним запросом, флаг `post`, `"Results".task_id`; открытое задание `new` с тем же `result_id` заменяет, `taken` — отказ «занято» |
+| BUH 1C — Результат задания 1С | `7OHmcMm2ZaCASuKP` | вебхук `1c-task-result`: по `context.handler` дописывает Results, credit_splits, bank_answers или пишет отказ в `error_text`; Results обновляется только если `task_id` совпал |
+| BUH 1C — Credit Posting v2 (очередь) | `8fCUOmrSG30ZhgYh` | копия Credit Posting v2: `cp: existing`, задание вместо Post to 1C, ждёт до 30 с через `/1c/n8n/wait`, отвечает в прежней форме; не дождался — `unreachable_1c: true, queued: true` |
+
+Вебхук `1c-instance-alert` пока никто не принимает: relay делает три попытки, пишет в журнал «alert not delivered», и тревога теряется. Тревога о состоянии видна и в самих таблицах (`"1c_instances".status = 'pending'`, `"1c_bases".state = 'paused'`).
 
 ## Тесты
 
-`1c/test/run.sh` создаёт локальную базу `BUH_1c_test` с заглушками таблиц BUH, применяет все миграции и запускает `node --test`. Нужен PostgreSQL, где можно выполнить psql от `postgres`; команду можно задать в `ADMIN_PSQL` (например, `ADMIN_PSQL="runuser -u postgres -- psql"`). Проверяются привязка, `hello`, длинный опрос с пробуждением по NOTIFY и по `presence`, результат и его повтор, копия и расхождение `seq`, истечение аренды, диспетчер с поддельной 1С и разбор ответа 1С.
+`1c/test/run.sh` создаёт локальную базу `BUH_1c_test` с заглушками таблиц BUH, применяет все миграции и запускает `node --test`. Нужен PostgreSQL, где можно выполнить psql от `postgres`; команду можно задать в `ADMIN_PSQL` (например, `ADMIN_PSQL="runuser -u postgres -- psql"`). Проверяются привязка, `hello`, длинный опрос с пробуждением по NOTIFY и по `presence`, результат и его повтор, копия и расхождение `seq`, истечение аренды, диспетчер с поддельной 1С и разбор ответа 1С, контрагент в документе (новый, выбранный, ошибка заполнения, отказ 1С), `/1c/n8n/wait` и передача `context` в n8n.
 
 ## Источники
 
