@@ -2,6 +2,7 @@ const http = require('http');
 const crypto = require('crypto');
 const WebSocket = require('ws');
 const { decodeQr, wechatAvailable, splitByQr } = require('./qr');
+const { createGateway } = require('./1c');
 
 // ─────────────────────────────────────────────────────────────────────────
 // Настройки через переменные окружения Render
@@ -245,6 +246,9 @@ function reply(res, code, obj) {
   res.end(JSON.stringify(obj));
 }
 
+// Шлюз 1С (16.12.2026): модули 1С ходят на /1c/* со своим ключом базы — docs/1c-gateway.md.
+const gateway1c = createGateway({ sendToUserId });
+
 const server = http.createServer((req, res) => {
   req.relayRes = res; // readBody отвечает 413 на слишком большой запрос
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -255,7 +259,13 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'GET' && req.url === '/health') {
-    reply(res, 200, { status: 'ok', sessions: sessions.size, watched_executions: runs.size, qr_wechat: wechatAvailable() });
+    reply(res, 200, { status: 'ok', sessions: sessions.size, watched_executions: runs.size, qr_wechat: wechatAvailable(), db_1c: gateway1c.health() });
+    return;
+  }
+
+  // Модули 1С: свой ключ базы вместо X-Relay-Key, поэтому до проверки ключа relay.
+  if (req.url === '/1c' || req.url.startsWith('/1c/')) {
+    gateway1c.handle(req, res);
     return;
   }
 
@@ -438,6 +448,8 @@ wss.on('connection', ws => {
           const token = typeof msg.fcm_token === 'string' ? msg.fcm_token.trim() : '';
           entry.fcmToken = token || null;
           entry.seenAt = Date.now();
+          // Организация, открытая в окне, — её база 1С опрашивает шлюз без пауз.
+          gateway1c.presence(msg);
         }
         return;
       }
@@ -497,3 +509,9 @@ wss.on('connection', ws => {
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => console.log(`Relay server running on port ${PORT}`));
+
+// Render при перезапуске шлёт SIGTERM: закрыть соединения с базой аккуратно.
+process.on('SIGTERM', () => {
+  gateway1c.stop().catch(() => {}).finally(() => process.exit(0));
+  setTimeout(() => process.exit(0), 5000).unref();
+});

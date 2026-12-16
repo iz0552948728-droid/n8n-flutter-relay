@@ -1,0 +1,160 @@
+// Очередь заданий "1c_tasks": выдача, результат, возврат просроченных, уведомления n8n.
+
+const LEASE_MINUTES = 5;     // на одно задание; у n-го в пачке — n × 5 минут
+const MAX_ATTEMPTS = 5;      // столько раз аренда может истечь, дальше — failed
+
+// Ожидающие длинные опросы: base_id → набор функций-будильников.
+function createWaiters() {
+  const byBase = new Map();
+  return {
+    // Ждать до ms миллисекунд или до wake(baseId). Возвращает функцию отмены.
+    wait(baseId, ms) {
+      let done;
+      const p = new Promise(resolve => { done = resolve; });
+      const set = byBase.get(baseId) || new Set();
+      byBase.set(baseId, set);
+      const fire = () => { clearTimeout(t); set.delete(fire); if (!set.size) byBase.delete(baseId); done(); };
+      const t = setTimeout(fire, ms);
+      set.add(fire);
+      return { promise: p, cancel: fire };
+    },
+    wake(baseId) {
+      const set = byBase.get(Number(baseId));
+      if (set) [...set].forEach(f => f());
+    },
+    wakeAll() { [...byBase.keys()].forEach(id => this.wake(id)); },
+    count() { let n = 0; byBase.forEach(s => { n += s.size; }); return n; },
+  };
+}
+
+// Сборки сравниваются по числам через точку: 1.0.10 новее 1.0.9.
+function buildParts(b) {
+  return String(b || '').split('.').map(p => (/^\d{1,9}$/.test(p.trim()) ? Number(p) : 0));
+}
+function compareBuild(a, b) {
+  const x = buildParts(a); const y = buildParts(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] || 0) - (y[i] || 0);
+    if (d) return d < 0 ? -1 : 1;
+  }
+  return 0;
+}
+const buildSql = (e) => `(SELECT coalesce(array_agg(CASE WHEN p ~ '^\\d{1,9}$' THEN p::int ELSE 0 END ORDER BY o), '{}')
+                             FROM unnest(string_to_array(${e}, '.')) WITH ORDINALITY AS u(p, o))`;
+
+// Выдать до limit заданий базы. takenBy — id установки модуля или null (диспетчер http).
+// Одно задание не уйдёт дважды: FOR UPDATE SKIP LOCKED.
+async function takeTasks(db, { baseId, limit, build, takenBy }) {
+  const r = await db.query(
+    `WITH picked AS (
+        SELECT id FROM "1c_tasks"
+         WHERE base_id = $1 AND status = 'new' AND available_at <= now()
+           AND (min_build IS NULL OR ($3::text IS NOT NULL AND ${buildSql('min_build')} <= ${buildSql('$3::text')}))
+         ORDER BY id
+         LIMIT $2
+         FOR UPDATE SKIP LOCKED
+     ), numbered AS (
+        SELECT id, row_number() OVER (ORDER BY id) AS n FROM picked
+     )
+     UPDATE "1c_tasks" t
+        SET status = 'taken', taken_by = $4,
+            lease_until = now() + make_interval(mins => ${LEASE_MINUTES} * n.n::int)
+       FROM numbered n
+      WHERE t.id = n.id
+     RETURNING t.id, t.kind, t.org_id, t.payload, t.post, t.result_id, t.created_by,
+               to_char(t.lease_until, 'YYYY-MM-DD"T"HH24:MI:SS') AS lease_until,
+               extract(epoch FROM t.lease_until - now())::int AS lease_seconds,
+               (SELECT o."INN_ORG" FROM "My Organizations" o WHERE o."ID" = t.org_id) AS org_inn,
+               t.result`,
+    [baseId, limit, takenBy === null ? null : (build || ''), takenBy],
+  );
+  return r.rows.sort((a, b) => a.id - b.id);
+}
+
+// Результат задания. Принимается только от того, кто его взял (taken_by),
+// в том числе с опозданием, когда аренда уже истекла и задание снова new:
+// документ в 1С уже записан, второй раз выполнять его незачем.
+// → { saved: row } | { ignored: true } | { notYours: true } | { notFound: true }
+async function saveResult(db, { taskId, baseId, takenBy, result }) {
+  const status = result.ok === true ? 'done' : 'failed';
+  const r = await db.query(
+    `UPDATE "1c_tasks"
+        SET status = $5, result = $4, done_at = now(), lease_until = NULL
+      WHERE id = $1 AND base_id = $2 AND taken_by IS NOT DISTINCT FROM $3
+        AND status IN ('taken', 'new')
+      RETURNING id, base_id, org_id, kind, result_id, created_by, status`,
+    [taskId, baseId, takenBy, result, status],
+  );
+  if (r.rows[0]) return { saved: r.rows[0] };
+  const cur = await db.query(
+    `SELECT status FROM "1c_tasks" WHERE id = $1 AND base_id = $2`, [taskId, baseId]);
+  if (!cur.rows[0]) return { notFound: true };
+  if (['done', 'failed', 'cancelled'].includes(cur.rows[0].status)) return { ignored: true };
+  return { notYours: true };
+}
+
+// Аренда истекла без результата: задание снова new (attempts + 1),
+// после MAX_ATTEMPTS — failed. Триггер "1c_tasks_notify" сам будит шлюз.
+async function reapLeases(db) {
+  const r = await db.query(
+    `UPDATE "1c_tasks"
+        SET attempts = attempts + 1,
+            status = CASE WHEN attempts + 1 >= ${MAX_ATTEMPTS} THEN 'failed' ELSE 'new' END,
+            lease_until = NULL,
+            done_at = CASE WHEN attempts + 1 >= ${MAX_ATTEMPTS} THEN now() END,
+            result = CASE WHEN attempts + 1 >= ${MAX_ATTEMPTS}
+                          THEN jsonb_build_object('ok', false,
+                                 'message', '1С не вернула результат за ${MAX_ATTEMPTS} попыток',
+                                 'detail', 'аренда истекла')
+                          ELSE result END
+      WHERE status = 'taken' AND lease_until < now()
+      RETURNING id, base_id, org_id, kind, result_id, created_by, status`,
+  );
+  return r.rows;
+}
+
+// Результаты, о которых n8n ещё не знает.
+async function unnotified(db, limit = 50) {
+  const r = await db.query(
+    `SELECT id AS task_id, base_id, org_id, kind, result_id, created_by, status, post, result,
+            to_char(done_at, 'YYYY-MM-DD"T"HH24:MI:SS') AS done_at
+       FROM "1c_tasks"
+      WHERE status IN ('done', 'failed') AND notified_at IS NULL
+      ORDER BY id
+      LIMIT $1`,
+    [limit],
+  );
+  return r.rows;
+}
+
+async function markNotified(db, taskId) {
+  await db.query(`UPDATE "1c_tasks" SET notified_at = now() WHERE id = $1`, [taskId]);
+}
+
+// Есть ли у базы задания, поставленные людьми и ещё не выполненные:
+// пока человек ждёт результат, база активна.
+async function hasUserTasks(db, baseId) {
+  const r = await db.query(
+    `SELECT EXISTS (SELECT 1 FROM "1c_tasks"
+                     WHERE base_id = $1 AND status IN ('new', 'taken') AND created_by IS NOT NULL) AS x`,
+    [baseId]);
+  return r.rows[0].x;
+}
+
+// Вид задания для модуля: то, что уходит в GET /1c/tasks.
+function taskForModule(t) {
+  return {
+    id: t.id,
+    kind: t.kind,
+    org_inn: t.org_inn,
+    post: t.post,
+    lease_until: t.lease_until,
+    lease_seconds: t.lease_seconds,
+    payload: t.payload,
+  };
+}
+
+module.exports = {
+  createWaiters, takeTasks, saveResult, reapLeases, unnotified, markNotified, hasUserTasks,
+  taskForModule, compareBuild, LEASE_MINUTES, MAX_ATTEMPTS,
+};

@@ -1,6 +1,6 @@
 -- Заглушки существующих таблиц базы BUH для локальных тестов шлюза.
 -- Колонки — как в рабочей базе на 15.12.2026 (только нужные шлюзу).
-CREATE ROLE n8n_app LOGIN;
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'n8n_app') THEN CREATE ROLE n8n_app LOGIN; END IF; END $$;
 CREATE TABLE "Users" (
   id serial PRIMARY KEY,
   email varchar NOT NULL,
