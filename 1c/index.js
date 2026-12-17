@@ -167,6 +167,29 @@ function createGateway(opts = {}) {
     return who;
   }
 
+  // POST /1c/app/decide {jwt, notification_id, action}: решение по тревоге из приложения
+  // (переезд или копия, снять паузу). Токен, право и само решение проверяет onec_decide
+  // в базе (1c/sql/005_decisions.sql). Получателям закрытых карточек — сигнал обновить список.
+  const allowDecide = rateLimiter(30, 60000);
+  async function routeAppDecide(req, res) {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    if (!allowDecide(ip)) throw err.tooMany();
+    const body = await readJson(req, 16384);
+    const id = Number(body.notification_id);
+    const action = String(body.action || '');
+    if (typeof body.jwt !== 'string' || !body.jwt) throw new HttpError(401, { error: 'unauthorized' });
+    if (!Number.isInteger(id) || id <= 0) throw err.badRequest('notification_id is required');
+    if (!['move', 'copy', 'resume'].includes(action)) throw err.badRequest('action must be move, copy or resume');
+    const r = await db.query('SELECT onec_decide($1, $2::int, $3) AS r', [body.jwt, id, action]);
+    const out = r.rows[0].r || {};
+    const recipients = Array.isArray(out.recipients) ? out.recipients : [];
+    for (const uid of recipients) sendToUserId(uid, { type: 'trigger!', user_id: uid });
+    log(`decide: notification ${id}, ${action} → ${out.status}`);
+    const code = { done: 200, already: 409, stale: 409, forbidden: 403, unauthorized: 401, bad_request: 400 }[out.status] || 500;
+    send(res, code, { success: out.status === 'done', status: out.status, message: out.message || null,
+      answered_name: out.answered_name || null });
+  }
+
   async function routePair(req, res) {
     const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
     if (!allowPair(ip)) throw err.tooMany();
@@ -331,6 +354,7 @@ function createGateway(opts = {}) {
     const path = u.pathname.replace(/\/+$/, '');
     try {
       if (req.method === 'POST' && path === '/1c/pair') return await routePair(req, res);
+      if (req.method === 'POST' && path === '/1c/app/decide') return await routeAppDecide(req, res);
       if (req.method === 'POST' && path === '/1c/n8n/wait') return await routeN8nWait(req, res);
       if (req.method === 'POST' && path === '/1c/hello') return await routeHello(req, res);
       if (req.method === 'GET' && path === '/1c/tasks') return await routeTasks(req, res, u.searchParams);

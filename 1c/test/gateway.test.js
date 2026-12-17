@@ -296,6 +296,96 @@ test('seq разошёлся (восстановили из копии): 409, б
   admin(`UPDATE "1c_bases" SET state = 'active' WHERE id = ${ids.baseA}`);
 });
 
+test('решение по тревоге: право, первый ответ закрывает у всех, переезд, копия, пауза', async () => {
+  const user = (name, isAdmin) => Number(admin(
+    `INSERT INTO "Users"(email, last_name, is_admin) VALUES ('${name}@example.test', '${name}', ${isAdmin}) RETURNING id`));
+  const sa = user('Супер', 2); const ad = user('Админов', 1); const sn = user('Старший', 0);
+  const pl = user('Простой', 0); const stranger = user('Чужой', 1);
+  admin(`INSERT INTO "User_orgs"(user_id, org_id, docs_admin) VALUES
+         (${ad}, ${ids.orgA}, false), (${sn}, ${ids.orgA2}, true), (${pl}, ${ids.orgA}, false)`);
+  const card = (uid, kind, q) => Number(admin(
+    `INSERT INTO "User_notifications"(user_id, admin_message, user_message, kind, question, question_state)
+     VALUES (${uid}, 'Тревога', 'Тревога', '${kind}', '${JSON.stringify(q)}', 'open') RETURNING id`));
+  const decide = async (uid, id, action) => {
+    const r = await fetch(gwUrl + '/1c/app/decide', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jwt: `test-${uid}`, notification_id: id, action }) });
+    return { status: r.status, body: await r.json() };
+  };
+
+  // Модуль на новом месте → pending и карточки.
+  const moved = { ...mod, guid: crypto.randomUUID(), fp: fp(), seq: mod.seq };
+  assert.equal((await call('POST', '/1c/hello', { details: { computer: 'NEW' } }, moved)).status, 409);
+  const inst = Number(admin(`SELECT id FROM "1c_instances" WHERE instance_guid = '${moved.guid}'`));
+  const q = { instance_id: inst, base_id: ids.baseA };
+  const cSa = card(sa, '1c_move', q); const cAd = card(ad, '1c_move', q); const cSn = card(sn, '1c_move', q);
+  const cPl = card(pl, '1c_move', q); const cSt = card(stranger, '1c_move', q);
+
+  assert.equal((await decide(sn, cSn, 'nope')).status, 400);
+  assert.equal((await decide(sn, cSn + 100000, 'move')).body.status, 'forbidden');   // не его карточка
+  assert.equal((await decide(pl, cPl, 'move')).body.status, 'forbidden');          // простой пользователь
+  assert.equal((await decide(stranger, cSt, 'move')).body.status, 'forbidden');    // админ не этой базы
+  const bad = await fetch(gwUrl + '/1c/app/decide', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jwt: 'wrong', notification_id: cSn, action: 'move' }) });
+  assert.equal(bad.status, 401);
+
+  // Старший пользователь подтверждает переезд: карточки закрыты у всех, им сигнал.
+  pushed.length = 0;
+  const ok = await decide(sn, cSn, 'move');
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ok.body.status, 'done');
+  assert.equal(admin(`SELECT status FROM "1c_instances" WHERE id = ${inst}`), 'active');
+  assert.equal(admin(`SELECT count(*) FROM "1c_instances" WHERE base_id = ${ids.baseA} AND status = 'active'`), '1');
+  assert.equal(admin(`SELECT decided_by FROM "1c_instances" WHERE id = ${inst}`), String(sn));
+  assert.match(admin(`SELECT admin_message FROM "User_notifications" WHERE id = ${cAd}`), /переезд подтвердил Старший/);
+  assert.equal(admin(`SELECT count(*) FROM "User_notifications" WHERE question_state = 'open' AND kind = '1c_move'`), '0');
+  assert.deepEqual(pushed.map(p => p.uid).sort((a, b) => a - b), [sa, ad, sn, pl, stranger].sort((a, b) => a - b));
+  assert.equal(pushed[0].payload.type, 'trigger!');
+
+  // Суперадмин отвечает следом — «уже решил».
+  const late = await decide(sa, cSa, 'copy');
+  assert.equal(late.status, 409);
+  assert.equal(late.body.status, 'already');
+  assert.equal(late.body.answered_name, 'Старший');
+
+  // Модуль на новом месте принимается с любым своим счётчиком один раз, дальше — обычный seq.
+  moved.seq = 1000;
+  const h = await call('POST', '/1c/hello', {}, moved);
+  assert.equal(h.status, 200, JSON.stringify(h.body));
+  assert.equal(h.body.next_seq, 1001);
+  assert.equal((await call('POST', '/1c/hello', {}, moved)).status, 200);
+  const old = { ...mod };
+  assert.equal((await call('POST', '/1c/hello', {}, old)).status, 409);               // прежнее место списано
+  assert.equal(admin(`SELECT status FROM "1c_instances" WHERE instance_guid = '${mod.guid}'`), 'pending');
+
+  // Копия: прежнее место снова пришло → админ отклоняет его.
+  const oldInst = Number(admin(`SELECT id FROM "1c_instances" WHERE instance_guid = '${mod.guid}'`));
+  const cCopy = card(ad, '1c_move', { instance_id: oldInst, base_id: ids.baseA });
+  assert.equal((await decide(ad, cCopy, 'copy')).body.status, 'done');
+  assert.equal(admin(`SELECT status FROM "1c_instances" WHERE id = ${oldInst}`), 'rejected');
+  assert.equal((await call('POST', '/1c/hello', {}, old)).body.reason, 'rejected');
+  Object.assign(mod, moved);
+
+  // Пауза: админ снимает, установка принимает разошедшийся счётчик один раз.
+  admin(`UPDATE "1c_bases" SET state = 'paused' WHERE id = ${ids.baseA}`);
+  const cP = card(ad, '1c_pause', { base_id: ids.baseA, instance_id: inst });
+  const cP2 = card(sa, '1c_pause', { base_id: ids.baseA, instance_id: inst });
+  assert.equal((await decide(ad, cP, 'move')).status, 400);
+  assert.equal((await decide(ad, cP, 'resume')).body.status, 'done');
+  assert.equal(admin(`SELECT state FROM "1c_bases" WHERE id = ${ids.baseA}`), 'active');
+  assert.match(admin(`SELECT admin_message FROM "User_notifications" WHERE id = ${cP2}`), /паузу снял Админов/);
+  mod.seq = 5;
+  assert.equal((await call('POST', '/1c/hello', {})).status, 200);
+  const good = mod.seq;
+  mod.seq = 2;
+  assert.equal((await call('POST', '/1c/hello', {})).status, 409);                     // второй раз — уже нет
+  mod.seq = good;
+  admin(`UPDATE "1c_bases" SET state = 'active' WHERE id = ${ids.baseA}`);
+  // Карточка закрытой тревоги после смены состояния: решение не нужно.
+  const cP3 = card(sa, '1c_pause', { base_id: ids.baseA, instance_id: inst });
+  assert.equal((await decide(sa, cP3, 'resume')).body.status, 'stale');
+  assert.equal(admin(`SELECT question_state FROM "User_notifications" WHERE id = ${cP3}`), 'stale');
+});
+
 test('диспетчер http: успех → done, ответ 1С разобран', async () => {
   pushed.length = 0;
   oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"Документ успешно создан; id 11111111-2222-3333-4444-555555555555 number 0001-17"}' };
