@@ -195,7 +195,7 @@ function createGateway(opts = {}) {
 
   // Статус 1С для приложения: «Ждёт 1С» у документов, «1С не в сети» у организаций,
   // подробности подключения суперадмину (006_app_status.sql).
-  const allowStatus = rateLimiter(60, 60000);
+  const allowStatus = rateLimiter(240, 60000);
   async function routeAppStatus(req, res) {
     const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
     if (!allowStatus(ip)) throw err.tooMany();
