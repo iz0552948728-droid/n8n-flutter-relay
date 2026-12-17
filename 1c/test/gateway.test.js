@@ -433,7 +433,7 @@ test('статус 1С для приложения: свои организац�
   }
 });
 
-test('раздел «1С»: код подключения создаёт базу, пауза, переезд, право', async () => {
+test('раздел «1С»: код подключения создаёт базу, пауза, переезд, проведение, право', async () => {
   const user = (name, isAdmin) => Number(admin(
     `INSERT INTO "Users"(email, last_name, is_admin) VALUES ('${name}@example.test', '${name}', ${isAdmin}) RETURNING id`));
   const ad = user('АдминНовой', 1); const sn = user('СтаршийНовой', 0); const pl = user('ПростойНовой', 0);
@@ -457,6 +457,17 @@ test('раздел «1С»: код подключения создаёт баз�
   assert.equal((await manage(pl, 'pair_code')).body.status, 'forbidden');
   assert.equal((await manage(sn, 'pause')).body.status, 'stale');               // базы ещё нет
   assert.equal((await manage(sn, 'nope')).status, 400);
+
+  // Проведение: базы не требует; простой — нельзя; тот же режим — stale; неверный — 400.
+  assert.equal((await st(sn)).post_mode, 'always');
+  assert.equal((await manage(pl, 'post_mode', { post_mode: 'never' })).body.status, 'forbidden');
+  assert.equal((await manage(sn, 'post_mode', { post_mode: 'sometimes' })).status, 400);
+  const pm = await manage(sn, 'post_mode', { post_mode: 'clean_only' });
+  assert.equal(pm.body.status, 'done', JSON.stringify(pm.body));
+  assert.match(pm.body.message, /только документы без замечаний/);
+  assert.equal(admin(`SELECT post_mode FROM "My Organizations" WHERE "ID" = ${org}`), 'clean_only');
+  assert.equal((await manage(sn, 'post_mode', { post_mode: 'clean_only' })).body.status, 'stale');
+  assert.equal((await st(sn)).post_mode, 'clean_only');
 
   // Код подключения: база создаётся со связью module, код подключает модуль.
   const c = await manage(sn, 'pair_code', { hosting: 'client' });
@@ -500,6 +511,10 @@ test('раздел «1С»: код подключения создаёт баз�
   assert.match(admin(`SELECT admin_message FROM "User_notifications" WHERE user_id = ${sn} ORDER BY id DESC LIMIT 1`), /Код подключения 1С «ООО Новая» выдал АдминНовой/);
   const nm2 = { guid: crypto.randomUUID(), fp: fp() };
   assert.equal((await call('POST', '/1c/pair', { code: c2.body.code, instance_guid: nm2.guid, fingerprint: nm2.fp }, {})).status, 200);
+
+  // С базой о смене проведения узнают остальные.
+  assert.equal((await manage(ad, 'post_mode', { post_mode: 'never' })).body.status, 'done');
+  assert.match(admin(`SELECT admin_message FROM "User_notifications" WHERE user_id = ${sn} ORDER BY id DESC LIMIT 1`), /Проведение в 1С «ООО Новая»: не проводить/);
   assert.equal(admin(`SELECT state FROM "1c_bases" WHERE id = ${base}`), 'active');
   assert.equal(admin(`SELECT status FROM "1c_instances" WHERE instance_guid = '${nm.guid}'`), 'retired');
 });
