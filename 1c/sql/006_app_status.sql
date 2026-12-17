@@ -18,7 +18,7 @@
 -- Ответ:
 -- {status: 'ok',
 --  superadmin: bool,
---  orgs:    [{org_id, base_id, transport, state, online, last_seen, waiting, can_manage}],
+--  orgs:    [{org_id, base_id, transport, state, online, last_seen, waiting, can_manage, post_mode}],
 --  waiting: [{task_id, org_id, result_id, raw_id, since}],   -- документы «Ждёт 1С», до 300
 --  bases:   [{base_id, title, hosting, transport, state, module_build, platform, file_mode,
 --             last_seen, online, queued, taken, failed_day, instance, pending}]}   -- суперадмин
@@ -93,7 +93,8 @@ BEGIN
                'online', b.online,
                'last_seen', to_char(b.last_seen, 'YYYY-MM-DD"T"HH24:MI:SS'),
                'waiting', (SELECT count(*) FROM w WHERE w.org_id = o."ID"),
-               'can_manage', v_super OR onec_can_manage(v_user, o."ID"))
+               'can_manage', v_super OR onec_can_manage(v_user, o."ID"),
+               'post_mode', o.post_mode)
              ORDER BY o."ID")
         FROM "My Organizations" o LEFT JOIN b ON b.id = o.base_id
        WHERE o."ID" = ANY (v_orgs)), '[]'),
@@ -165,6 +166,8 @@ $$;
 --               подтверждают карточкой «Переезд» / «Копия».
 --   resume    — paused или migrating → active (снять паузу / отменить переезд); открытые карточки
 --               «база на паузе» закрываются у всех.
+--   post_mode — проведение документов организации: opts {post_mode}: always (проводить всегда),
+--               clean_only (только без замечаний), never (не проводить). Базы не требует.
 -- О паузе, переезде, снятии и коде для уже подключённой базы узнают остальные, кто может решать.
 -- Ответ: {status, message, base_id, recipients}; status: done | stale | forbidden | unauthorized |
 -- bad_request.
@@ -184,6 +187,7 @@ DECLARE
   v_when  text := to_char(localtimestamp, 'DD.MM.YYYY HH24:MI');
   v_hash  text := lower(COALESCE(p_opts->>'code_hash', ''));
   v_host  text := COALESCE(NULLIF(p_opts->>'hosting', ''), 'client');
+  v_post  text := COALESCE(p_opts->>'post_mode', '');
   v_text  text;
   v_msg   text;
   v_rcpt  int[] := '{}';
@@ -194,20 +198,40 @@ BEGIN
     RETURN jsonb_build_object('status', 'unauthorized', 'message', 'Требуется повторный вход');
   END IF;
   v_user := v_auth.user_id;
-  IF p_action NOT IN ('pair_code', 'pause', 'migrate', 'resume') THEN
+  IF p_action NOT IN ('pair_code', 'pause', 'migrate', 'resume', 'post_mode') THEN
     RETURN jsonb_build_object('status', 'bad_request', 'message', 'Неизвестное действие');
   END IF;
   IF p_action = 'pair_code' AND (v_hash !~ '^[0-9a-f]{64}$' OR v_host NOT IN ('ours', 'client')) THEN
     RETURN jsonb_build_object('status', 'bad_request', 'message', 'Неверный запрос кода');
   END IF;
+  IF p_action = 'post_mode' AND v_post NOT IN ('always', 'clean_only', 'never') THEN
+    RETURN jsonb_build_object('status', 'bad_request', 'message', 'Неизвестный режим проведения');
+  END IF;
 
-  SELECT "ID" AS id, "Title_ORG" AS title, base_id INTO v_org
+  SELECT "ID" AS id, "Title_ORG" AS title, base_id, post_mode INTO v_org
     FROM "My Organizations" WHERE "ID" = p_org FOR UPDATE;
   IF NOT FOUND OR NOT onec_can_manage(v_user, p_org) THEN
     RETURN jsonb_build_object('status', 'forbidden', 'message', 'Управлять 1С этой организации вы не можете');
   END IF;
   v_who := COALESCE(NULLIF(app_user_display(v_user), ''), 'пользователь ' || v_user);
   v_base := v_org.base_id;
+
+  IF p_action = 'post_mode' THEN
+    IF v_org.post_mode = v_post THEN
+      RETURN jsonb_build_object('status', 'stale', 'base_id', v_base, 'message', 'Этот режим уже выбран');
+    END IF;
+    UPDATE "My Organizations" SET post_mode = v_post WHERE "ID" = p_org;
+    v_msg := CASE v_post WHEN 'always' THEN 'проводить всегда'
+                         WHEN 'clean_only' THEN 'проводить только документы без замечаний'
+                         ELSE 'не проводить, оставлять бухгалтеру' END;
+    IF v_base IS NOT NULL THEN
+      v_rcpt := onec_tell_deciders(v_base, v_user,
+        'Проведение в 1С «' || COALESCE(NULLIF(v_org.title, ''), 'организация ' || p_org) || '»: '
+        || v_msg || '. Изменил ' || v_who || ', ' || v_when || '.');
+    END IF;
+    RETURN jsonb_build_object('status', 'done', 'base_id', v_base,
+      'message', 'Проведение: ' || v_msg, 'recipients', to_jsonb(v_rcpt));
+  END IF;
 
   IF v_base IS NULL THEN
     IF p_action <> 'pair_code' THEN
