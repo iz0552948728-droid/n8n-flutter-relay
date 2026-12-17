@@ -95,7 +95,9 @@ function createGateway(opts = {}) {
       const rows = await q.unnotified(db);
       for (const row of rows) {
         try {
-          await postN8n('1c-task-result', row);
+          // context.notify = false — результат ждёт тот, кто ставил задание (/1c/n8n/wait),
+          // вебхук не нужен: не тратим запуск n8n.
+          if (!(row.context && row.context.notify === false)) await postN8n('1c-task-result', row);
           await q.markNotified(db, row.task_id);
           notifyFails.delete(row.task_id);
           taskWaiters.wake(row.task_id);

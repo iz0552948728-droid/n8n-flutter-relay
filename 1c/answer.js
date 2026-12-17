@@ -3,7 +3,8 @@
 // (24–29.11.2026), чтобы результат через relay совпадал с тем, что писал n8n.
 //
 // parse1cAnswer({ status, text, netError }) →
-//   { unreachable, ok, message, detail, document_id, number, raw }
+//   { unreachable, ok, message, detail, document_id, number, raw, status, body }
+//   body — ответ 1С как есть: объект, если это JSON, иначе текст (для «Адаптера записи в 1С»).
 //   unreachable — 1С не ответила (502/503/504, обрыв, таймаут): не отказ, задание повторить.
 
 // Тело 1С бывает объектом, строкой JSON и строкой JSON в кавычках — разворачиваем до объекта.
@@ -56,6 +57,8 @@ function parse1cAnswer({ status = 0, text = '', netError = '' }) {
       document_id: null,
       number: null,
       raw: rawMessage.slice(0, 2000),
+      status,
+      body: null,
     };
   }
 
@@ -92,7 +95,16 @@ function parse1cAnswer({ status = 0, text = '', netError = '' }) {
     document_id: idMatch && !/^0{8}-/.test(idMatch[1]) ? idMatch[1] : null,
     number: numMatch ? numMatch[1] : null,
     raw: rawMessage.slice(0, 2000),
+    status,
+    body: answerBody(oneC, text),
   };
+}
+
+// Ответ 1С целиком для n8n: объект — если не слишком большой, иначе текст с обрезкой.
+const BODY_MAX = 20000;
+function answerBody(oneC, text) {
+  if (oneC && JSON.stringify(oneC).length <= BODY_MAX) return oneC;
+  return String(text || '').replace(/^\uFEFF/, '').slice(0, BODY_MAX);
 }
 
 module.exports = { parse1cAnswer, humanText };
