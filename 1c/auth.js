@@ -8,6 +8,9 @@ const FINGERPRINT = /^[0-9a-f]{64}$/;
 
 const sha256 = (s) => crypto.createHash('sha256').update(String(s), 'utf8').digest('hex');
 const newKey = () => 'k1_' + crypto.randomBytes(32).toString('base64url');
+// Код подключения: 8 знаков без похожих (0/O, 1/I/L), показываем как XXXX-XXXX.
+const CODE_ABC = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const newPairCode = () => Array.from({ length: 8 }, () => CODE_ABC[crypto.randomInt(CODE_ABC.length)]).join('');
 
 function cleanDetails(details) {
   if (!details || typeof details !== 'object' || Array.isArray(details)) return null;
@@ -137,7 +140,11 @@ async function pair(db, body) {
     );
     const pc = codes.rows[0];
     if (!pc) return null;
-    await c.query(`UPDATE "1c_bases" SET key_hash = $2, last_seen = now() WHERE id = $1`,
+    // Подключение по коду во время переезда и есть его конец: база снова работает.
+    await c.query(
+      `UPDATE "1c_bases" SET key_hash = $2, last_seen = now(),
+              state = CASE WHEN state = 'migrating' THEN 'active' ELSE state END
+        WHERE id = $1`,
       [pc.base_id, sha256(key)]);
     await c.query(
       `UPDATE "1c_instances" SET status = 'retired', decided_by = $2, decided_at = now()
@@ -159,4 +166,4 @@ async function pair(db, body) {
   return { key, next_seq: 0, ...result };
 }
 
-module.exports = { authenticate, issueSeq, pair, parseHeaders, sha256, newKey };
+module.exports = { authenticate, issueSeq, pair, parseHeaders, sha256, newKey, newPairCode };

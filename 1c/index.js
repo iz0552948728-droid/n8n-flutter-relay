@@ -9,7 +9,7 @@
 //   N8N_BASE_URL, RELAY_KEY                — вебхуки n8n 1c-task-result и 1c-instance-alert
 const crypto = require('crypto');
 const { createDb } = require('./db');
-const { authenticate, issueSeq, pair } = require('./auth');
+const { authenticate, issueSeq, pair, sha256, newPairCode } = require('./auth');
 const q = require('./queue');
 const { createActive } = require('./active');
 const { createDispatcher } = require('./dispatcher');
@@ -193,6 +193,54 @@ function createGateway(opts = {}) {
       answered_name: out.answered_name || null });
   }
 
+  // Статус 1С для приложения: «Ждёт 1С» у документов, «1С не в сети» у организаций,
+  // подробности подключения суперадмину (006_app_status.sql).
+  const allowStatus = rateLimiter(240, 60000);
+  async function routeAppStatus(req, res) {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    if (!allowStatus(ip)) throw err.tooMany();
+    const body = await readJson(req, 16384);
+    if (typeof body.jwt !== 'string' || !body.jwt) throw new HttpError(401, { error: 'unauthorized' });
+    const r = await db.query('SELECT onec_app_status($1) AS r', [body.jwt]);
+    const out = r.rows[0].r || {};
+    if (out.status === 'unauthorized') throw new HttpError(401, { error: 'unauthorized' });
+    send(res, 200, { success: true, superadmin: out.superadmin === true, orgs: out.orgs || [], waiting: out.waiting || [],
+      bases: out.bases || null });
+  }
+
+  // Кнопки раздела «1С»: код подключения, пауза, переезд, снять паузу (006_app_status.sql).
+  // Код делает relay и отдаёт только в ответе этому пользователю; в базу — sha256.
+  const allowManage = rateLimiter(30, 60000);
+  async function routeAppManage(req, res) {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    if (!allowManage(ip)) throw err.tooMany();
+    const body = await readJson(req, 16384);
+    const org = Number(body.org_id);
+    const action = String(body.action || '');
+    if (typeof body.jwt !== 'string' || !body.jwt) throw new HttpError(401, { error: 'unauthorized' });
+    if (!Number.isInteger(org) || org <= 0) throw err.badRequest('org_id is required');
+    if (!['pair_code', 'pause', 'migrate', 'resume'].includes(action)) {
+      throw err.badRequest('action must be pair_code, pause, migrate or resume');
+    }
+    const code = action === 'pair_code' ? newPairCode() : null;
+    const opts = code ? { code_hash: sha256(code), hosting: body.hosting === 'ours' ? 'ours' : 'client' } : {};
+    const r = await db.query('SELECT onec_manage($1, $2::int, $3, $4::jsonb) AS r',
+      [body.jwt, org, action, JSON.stringify(opts)]);
+    const out = r.rows[0].r || {};
+    const recipients = Array.isArray(out.recipients) ? out.recipients : [];
+    for (const uid of recipients) sendToUserId(uid, { type: 'trigger!', user_id: uid });
+    log(`manage: org ${org}, ${action} → ${out.status}`);
+    const done = out.status === 'done';
+    // Как у /1c/app/decide: отказ по праву — 200 с success: false, 401 — только неверный токен.
+    const codeHttp = { unauthorized: 401, bad_request: 400 }[out.status] || (out.status ? 200 : 500);
+    send(res, codeHttp, {
+      success: done, status: out.status, error: done ? undefined : out.status,
+      message: out.message || null, base_id: out.base_id || null,
+      code: done && code ? `${code.slice(0, 4)}-${code.slice(4)}` : undefined,
+      expires_in: done && code ? out.expires_in || 600 : undefined,
+    });
+  }
+
   async function routePair(req, res) {
     const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
     if (!allowPair(ip)) throw err.tooMany();
@@ -358,6 +406,8 @@ function createGateway(opts = {}) {
     try {
       if (req.method === 'POST' && path === '/1c/pair') return await routePair(req, res);
       if (req.method === 'POST' && path === '/1c/app/decide') return await routeAppDecide(req, res);
+      if (req.method === 'POST' && path === '/1c/app/status') return await routeAppStatus(req, res);
+      if (req.method === 'POST' && path === '/1c/app/manage') return await routeAppManage(req, res);
       if (req.method === 'POST' && path === '/1c/n8n/wait') return await routeN8nWait(req, res);
       if (req.method === 'POST' && path === '/1c/hello') return await routeHello(req, res);
       if (req.method === 'GET' && path === '/1c/tasks') return await routeTasks(req, res, u.searchParams);

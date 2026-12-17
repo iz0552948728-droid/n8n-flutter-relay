@@ -387,6 +387,123 @@ test('решение по тревоге: право, первый ответ з
   assert.equal(admin(`SELECT question_state FROM "User_notifications" WHERE id = ${cP3}`), 'stale');
 });
 
+test('статус 1С для приложения: свои организации, «Ждёт 1С», подробности суперадмину', async () => {
+  const user = (name, isAdmin) => Number(admin(
+    `INSERT INTO "Users"(email, last_name, is_admin) VALUES ('${name}@example.test', '${name}', ${isAdmin}) RETURNING id`));
+  const member = user('Сотрудник', 0); const sa = user('Главный', 2);
+  admin(`INSERT INTO "User_orgs"(user_id, org_id) VALUES (${member}, ${ids.orgA})`);
+  const res = Number(admin(`INSERT INTO "Results"("ORG_ID", "RAW_ID") VALUES (${ids.orgA}, 555) RETURNING "Result_ID"`));
+  const task = Number(admin(`INSERT INTO "1c_tasks"(base_id, org_id, kind, payload, result_id, status, available_at)
+    VALUES (${ids.baseA}, ${ids.orgA}, 'post_document', '{}', ${res}, 'new', now() + interval '1 day') RETURNING id`));
+  admin(`UPDATE "1c_bases" SET last_seen = localtimestamp WHERE id = ${ids.baseA}`);
+  const status = async jwt => {
+    const r = await fetch(gwUrl + '/1c/app/status', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jwt }) });
+    return { status: r.status, body: await r.json() };
+  };
+  try {
+    assert.equal((await status('wrong')).status, 401);
+
+    const m = await status(`test-${member}`);
+    assert.equal(m.status, 200, JSON.stringify(m.body));
+    assert.deepEqual(m.body.orgs.map(o => o.org_id), [ids.orgA]);              // только своя организация
+    assert.equal(m.body.orgs[0].online, true);
+    assert.equal(m.body.orgs[0].transport, 'module');
+    assert.equal(m.body.orgs[0].waiting, 1);
+    assert.match(m.body.orgs[0].last_seen, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/);
+    assert.deepEqual(m.body.waiting.map(w => [w.task_id, w.raw_id, w.result_id]), [[task, 555, res]]);
+    assert.equal(m.body.bases, null);                                          // подробности — не ему
+    assert.equal(m.body.superadmin, false);
+    assert.equal(m.body.orgs[0].can_manage, false);                            // простой сотрудник
+
+    admin(`UPDATE "1c_bases" SET last_seen = localtimestamp - interval '10 minutes' WHERE id = ${ids.baseA}`);
+    assert.equal((await status(`test-${member}`)).body.orgs[0].online, false);
+
+    const s = await status(`test-${sa}`);
+    assert.ok(s.body.orgs.length >= 3);                                        // суперадмин — все с базой
+    const a = s.body.bases.find(b => b.base_id === ids.baseA);
+    const h = s.body.bases.find(b => b.base_id === ids.baseH);
+    assert.equal(a.queued >= 1, true);
+    assert.equal(a.online, false);
+    assert.ok(a.instance && a.instance.id);
+    assert.equal(h.online, null);                                              // у http модуля нет
+  } finally {
+    admin(`UPDATE "1c_tasks" SET status = 'cancelled' WHERE id = ${task}`);
+    admin(`UPDATE "1c_bases" SET last_seen = localtimestamp WHERE id = ${ids.baseA}`);
+  }
+});
+
+test('раздел «1С»: код подключения создаёт базу, пауза, переезд, право', async () => {
+  const user = (name, isAdmin) => Number(admin(
+    `INSERT INTO "Users"(email, last_name, is_admin) VALUES ('${name}@example.test', '${name}', ${isAdmin}) RETURNING id`));
+  const ad = user('АдминНовой', 1); const sn = user('СтаршийНовой', 0); const pl = user('ПростойНовой', 0);
+  const org = Number(admin(`INSERT INTO "My Organizations"("Title_ORG","INN_ORG") VALUES ('ООО Новая','7700000099') RETURNING "ID"`));
+  admin(`INSERT INTO "User_orgs"(user_id, org_id, docs_admin) VALUES (${ad}, ${org}, false), (${sn}, ${org}, true), (${pl}, ${org}, false)`);
+  const manage = async (uid, action, extra = {}) => {
+    const r = await fetch(gwUrl + '/1c/app/manage', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jwt: `test-${uid}`, org_id: org, action, ...extra }) });
+    return { status: r.status, body: await r.json() };
+  };
+  const st = async uid => {
+    const r = await fetch(gwUrl + '/1c/app/status', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jwt: `test-${uid}` }) });
+    return (await r.json()).orgs.find(o => o.org_id === org);
+  };
+
+  // Без базы: организация в статусе с base_id null, старшему можно управлять, простому — нет.
+  assert.equal((await st(sn)).base_id, null);
+  assert.equal((await st(sn)).can_manage, true);
+  assert.equal((await st(pl)).can_manage, false);
+  assert.equal((await manage(pl, 'pair_code')).body.status, 'forbidden');
+  assert.equal((await manage(sn, 'pause')).body.status, 'stale');               // базы ещё нет
+  assert.equal((await manage(sn, 'nope')).status, 400);
+
+  // Код подключения: база создаётся со связью module, код подключает модуль.
+  const c = await manage(sn, 'pair_code', { hosting: 'client' });
+  assert.equal(c.status, 200, JSON.stringify(c.body));
+  assert.match(c.body.code, /^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+  assert.equal(c.body.expires_in, 600);
+  const base = c.body.base_id;
+  assert.equal(admin(`SELECT transport || ' ' || hosting || ' ' || state FROM "1c_bases" WHERE id = ${base}`), 'module client active');
+  assert.equal(admin(`SELECT base_id FROM "My Organizations" WHERE "ID" = ${org}`), String(base));
+  assert.equal(admin(`SELECT count(*) FROM "1c_pair_codes" WHERE base_id = ${base} AND code_hash ~ '^[0-9a-f]{64}$'`), '1');
+  const nm = { guid: crypto.randomUUID(), fp: fp(), build: '1.0.3' };
+  const p = await call('POST', '/1c/pair', { code: c.body.code, instance_guid: nm.guid, fingerprint: nm.fp }, {});
+  assert.equal(p.status, 200, JSON.stringify(p.body));
+  assert.equal(admin(`SELECT status FROM "1c_instances" WHERE instance_guid = '${nm.guid}'`), 'active');
+
+  // Пауза: админ ставит, остальные (старший, суперадмины) получают уведомление и сигнал.
+  pushed.length = 0;
+  const pz = await manage(ad, 'pause');
+  assert.equal(pz.body.status, 'done', JSON.stringify(pz.body));
+  assert.equal(admin(`SELECT state FROM "1c_bases" WHERE id = ${base}`), 'paused');
+  assert.match(admin(`SELECT admin_message FROM "User_notifications" WHERE user_id = ${sn} ORDER BY id DESC LIMIT 1`), /Пауза 1С «ООО Новая»: поставил АдминНовой/);
+  assert.equal(admin(`SELECT count(*) FROM "User_notifications" WHERE user_id = ${ad} AND admin_message LIKE 'Пауза 1С%'`), '0');
+  assert.equal(admin(`SELECT count(*) FROM "User_notifications" WHERE user_id = ${pl}`), '0');
+  assert.ok(pushed.some(x => x.uid === sn && x.payload.type === 'trigger!'));
+  assert.equal((await manage(ad, 'pause')).body.status, 'stale');
+
+  // Снять паузу: карточки «на паузе» закрываются у всех.
+  const card = Number(admin(`INSERT INTO "User_notifications"(user_id, admin_message, user_message, kind, question, question_state)
+    VALUES (${ad}, 'Тревога', 'Тревога', '1c_pause', '{"base_id": ${base}}', 'open') RETURNING id`));
+  assert.equal((await manage(sn, 'resume')).body.status, 'done');
+  assert.equal(admin(`SELECT state FROM "1c_bases" WHERE id = ${base}`), 'active');
+  assert.equal(admin(`SELECT question_state FROM "User_notifications" WHERE id = ${card}`), 'stale');
+  assert.equal(admin(`SELECT seq_resync FROM "1c_instances" WHERE instance_guid = '${nm.guid}'`), 't');
+
+  // Переезд, затем подключение по новому коду заканчивает его.
+  assert.equal((await manage(ad, 'migrate')).body.status, 'done');
+  assert.equal(admin(`SELECT state FROM "1c_bases" WHERE id = ${base}`), 'migrating');
+  assert.equal((await manage(ad, 'migrate')).body.status, 'stale');
+  const c2 = await manage(ad, 'pair_code');
+  assert.equal(c2.body.base_id, base);                                          // база та же
+  assert.match(admin(`SELECT admin_message FROM "User_notifications" WHERE user_id = ${sn} ORDER BY id DESC LIMIT 1`), /Код подключения 1С «ООО Новая» выдал АдминНовой/);
+  const nm2 = { guid: crypto.randomUUID(), fp: fp() };
+  assert.equal((await call('POST', '/1c/pair', { code: c2.body.code, instance_guid: nm2.guid, fingerprint: nm2.fp }, {})).status, 200);
+  assert.equal(admin(`SELECT state FROM "1c_bases" WHERE id = ${base}`), 'active');
+  assert.equal(admin(`SELECT status FROM "1c_instances" WHERE instance_guid = '${nm.guid}'`), 'retired');
+});
+
 test('диспетчер http: успех → done, ответ 1С разобран', async () => {
   pushed.length = 0;
   oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"Документ успешно создан; id 11111111-2222-3333-4444-555555555555 number 0001-17"}' };
