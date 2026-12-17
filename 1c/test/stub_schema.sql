@@ -22,6 +22,7 @@ CREATE TABLE "Results" (
   "Result_ID" serial PRIMARY KEY,
   status smallint DEFAULT 1,
   "ORG_ID" integer,
+  "RAW_ID" integer,
   error_text text
 );
 

@@ -193,6 +193,20 @@ function createGateway(opts = {}) {
       answered_name: out.answered_name || null });
   }
 
+  // Статус 1С для приложения: «Ждёт 1С» у документов, «1С не в сети» у организаций,
+  // подробности подключения суперадмину (006_app_status.sql).
+  const allowStatus = rateLimiter(60, 60000);
+  async function routeAppStatus(req, res) {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    if (!allowStatus(ip)) throw err.tooMany();
+    const body = await readJson(req, 16384);
+    if (typeof body.jwt !== 'string' || !body.jwt) throw new HttpError(401, { error: 'unauthorized' });
+    const r = await db.query('SELECT onec_app_status($1) AS r', [body.jwt]);
+    const out = r.rows[0].r || {};
+    if (out.status === 'unauthorized') throw new HttpError(401, { error: 'unauthorized' });
+    send(res, 200, { success: true, orgs: out.orgs || [], waiting: out.waiting || [], bases: out.bases || null });
+  }
+
   async function routePair(req, res) {
     const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
     if (!allowPair(ip)) throw err.tooMany();
@@ -358,6 +372,7 @@ function createGateway(opts = {}) {
     try {
       if (req.method === 'POST' && path === '/1c/pair') return await routePair(req, res);
       if (req.method === 'POST' && path === '/1c/app/decide') return await routeAppDecide(req, res);
+      if (req.method === 'POST' && path === '/1c/app/status') return await routeAppStatus(req, res);
       if (req.method === 'POST' && path === '/1c/n8n/wait') return await routeN8nWait(req, res);
       if (req.method === 'POST' && path === '/1c/hello') return await routeHello(req, res);
       if (req.method === 'GET' && path === '/1c/tasks') return await routeTasks(req, res, u.searchParams);

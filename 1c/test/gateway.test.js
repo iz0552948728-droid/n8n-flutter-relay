@@ -387,6 +387,50 @@ test('решение по тревоге: право, первый ответ з
   assert.equal(admin(`SELECT question_state FROM "User_notifications" WHERE id = ${cP3}`), 'stale');
 });
 
+test('статус 1С для приложения: свои организации, «Ждёт 1С», подробности суперадмину', async () => {
+  const user = (name, isAdmin) => Number(admin(
+    `INSERT INTO "Users"(email, last_name, is_admin) VALUES ('${name}@example.test', '${name}', ${isAdmin}) RETURNING id`));
+  const member = user('Сотрудник', 0); const sa = user('Главный', 2);
+  admin(`INSERT INTO "User_orgs"(user_id, org_id) VALUES (${member}, ${ids.orgA})`);
+  const res = Number(admin(`INSERT INTO "Results"("ORG_ID", "RAW_ID") VALUES (${ids.orgA}, 555) RETURNING "Result_ID"`));
+  const task = Number(admin(`INSERT INTO "1c_tasks"(base_id, org_id, kind, payload, result_id, status, available_at)
+    VALUES (${ids.baseA}, ${ids.orgA}, 'post_document', '{}', ${res}, 'new', now() + interval '1 day') RETURNING id`));
+  admin(`UPDATE "1c_bases" SET last_seen = localtimestamp WHERE id = ${ids.baseA}`);
+  const status = async jwt => {
+    const r = await fetch(gwUrl + '/1c/app/status', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jwt }) });
+    return { status: r.status, body: await r.json() };
+  };
+  try {
+    assert.equal((await status('wrong')).status, 401);
+
+    const m = await status(`test-${member}`);
+    assert.equal(m.status, 200, JSON.stringify(m.body));
+    assert.deepEqual(m.body.orgs.map(o => o.org_id), [ids.orgA]);              // только своя организация
+    assert.equal(m.body.orgs[0].online, true);
+    assert.equal(m.body.orgs[0].transport, 'module');
+    assert.equal(m.body.orgs[0].waiting, 1);
+    assert.match(m.body.orgs[0].last_seen, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/);
+    assert.deepEqual(m.body.waiting.map(w => [w.task_id, w.raw_id, w.result_id]), [[task, 555, res]]);
+    assert.equal(m.body.bases, null);                                          // подробности — не ему
+
+    admin(`UPDATE "1c_bases" SET last_seen = localtimestamp - interval '10 minutes' WHERE id = ${ids.baseA}`);
+    assert.equal((await status(`test-${member}`)).body.orgs[0].online, false);
+
+    const s = await status(`test-${sa}`);
+    assert.ok(s.body.orgs.length >= 3);                                        // суперадмин — все с базой
+    const a = s.body.bases.find(b => b.base_id === ids.baseA);
+    const h = s.body.bases.find(b => b.base_id === ids.baseH);
+    assert.equal(a.queued >= 1, true);
+    assert.equal(a.online, false);
+    assert.ok(a.instance && a.instance.id);
+    assert.equal(h.online, null);                                              // у http модуля нет
+  } finally {
+    admin(`UPDATE "1c_tasks" SET status = 'cancelled' WHERE id = ${task}`);
+    admin(`UPDATE "1c_bases" SET last_seen = localtimestamp WHERE id = ${ids.baseA}`);
+  }
+});
+
 test('диспетчер http: успех → done, ответ 1С разобран', async () => {
   pushed.length = 0;
   oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"Документ успешно создан; id 11111111-2222-3333-4444-555555555555 number 0001-17"}' };
