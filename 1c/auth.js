@@ -52,13 +52,23 @@ async function authenticate(db, headers, { details, onAlert }) {
   if (!base) throw err.badKey();
 
   const found = await db.query(
-    `SELECT id, status, seq FROM "1c_instances"
+    `SELECT id, status, seq, seq_resync FROM "1c_instances"
       WHERE base_id = $1 AND instance_guid = $2 AND fingerprint = $3`,
     [base.id, h.guid, h.fingerprint],
   );
   const inst = found.rows[0];
 
   if (inst && inst.status === 'active') {
+    // После решения в приложении (переезд, снятая пауза) один раз принимаем счётчик модуля.
+    if (inst.seq_resync) {
+      const rs = await db.query(
+        `UPDATE "1c_instances" SET seq = $2::bigint, seq_resync = false, last_seen = now()
+          WHERE id = $1 AND seq_resync
+          RETURNING id, seq`,
+        [inst.id, h.seq],
+      );
+      if (rs.rows[0]) return { base, instance: rs.rows[0], build: h.build };
+    }
     // Счётчик сходится или отстаёт на шаг (потерялся прошлый ответ).
     const ok = await db.query(
       `UPDATE "1c_instances" SET last_seen = now()
