@@ -185,8 +185,11 @@ function createGateway(opts = {}) {
     const recipients = Array.isArray(out.recipients) ? out.recipients : [];
     for (const uid of recipients) sendToUserId(uid, { type: 'trigger!', user_id: uid });
     log(`decide: notification ${id}, ${action} → ${out.status}`);
-    const code = { done: 200, already: 409, stale: 409, forbidden: 403, unauthorized: 401, bad_request: 400 }[out.status] || 500;
-    send(res, code, { success: out.status === 'done', status: out.status, message: out.message || null,
+    // Отказ по праву и «уже решили» — 200 с success: false: приложение считает 403 отказом
+    // токена и пошло бы перелогиниваться. 401 — только неверный токен.
+    const code = { unauthorized: 401, bad_request: 400 }[out.status] || (out.status ? 200 : 500);
+    send(res, code, { success: out.status === 'done', status: out.status,
+      error: out.status === 'done' ? undefined : out.status, message: out.message || null,
       answered_name: out.answered_name || null });
   }
 

@@ -343,7 +343,8 @@ test('решение по тревоге: право, первый ответ з
 
   // Суперадмин отвечает следом — «уже решил».
   const late = await decide(sa, cSa, 'copy');
-  assert.equal(late.status, 409);
+  assert.equal(late.status, 200);
+  assert.equal(late.body.success, false);
   assert.equal(late.body.status, 'already');
   assert.equal(late.body.answered_name, 'Старший');
 
