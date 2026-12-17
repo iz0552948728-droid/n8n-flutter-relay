@@ -18,10 +18,14 @@
 -- Ответ:
 -- {status: 'ok',
 --  superadmin: bool,
---  orgs:    [{org_id, base_id, transport, state, online, last_seen, waiting, can_manage, post_mode}],
+--  orgs:    [{org_id, base_id, transport, state, online, last_seen, waiting, can_manage, post_mode,
+--             module_build, needs_build, build_waiting}],
 --  waiting: [{task_id, org_id, result_id, raw_id, since}],   -- документы «Ждёт 1С», до 300
 --  bases:   [{base_id, title, hosting, transport, state, module_build, platform, file_mode,
---             last_seen, online, queued, taken, failed_day, instance, pending}]}   -- суперадмин
+--             last_seen, online, queued, taken, failed_day, instance, pending,
+--             needs_build, build_waiting}]}   -- суперадмин
+-- needs_build — самая новая сборка, которой ждут задания базы (модулю они не выдаются),
+-- build_waiting — сколько таких заданий. Общий порог MIN_BUILD_1C добавляет relay.
 -- status unauthorized — неверный токен.
 --
 -- online: модуль спрашивал шлюз последние 3 минуты (длинный опрос 25 с и пауза до минуты между
@@ -31,6 +35,16 @@
 BEGIN;
 
 ALTER TABLE "1c_bases" ALTER COLUMN transport SET DEFAULT 'module';
+
+-- Сборка модуля как массив чисел: 1.0.10 новее 1.0.9 — так же сравнивает шлюз (queue.js).
+CREATE OR REPLACE FUNCTION onec_build_parts(p text)
+RETURNS int[]
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT COALESCE(array_agg(CASE WHEN x ~ '^\d{1,9}$' THEN x::int ELSE 0 END ORDER BY o), '{}')
+    FROM unnest(string_to_array(p, '.')) WITH ORDINALITY AS u(x, o)
+$$;
 
 -- Может ли пользователь управлять 1С организации: суперадмин, админ или старший пользователь.
 CREATE OR REPLACE FUNCTION onec_can_manage(p_user int, p_org int)
@@ -75,8 +89,19 @@ BEGIN
   WITH b AS (
     SELECT b.*,
            CASE WHEN b.transport = 'module'
-                THEN COALESCE(b.last_seen > localtimestamp - interval '3 minutes', false) END AS online
+                THEN COALESCE(b.last_seen > localtimestamp - interval '3 minutes', false) END AS online,
+           nb.needs_build, COALESCE(nb.build_waiting, 0) AS build_waiting
       FROM "1c_bases" b
+      -- Задания, которым нужна сборка новее установленной: модулю они не выдаются
+      -- («Обновите модуль 1С»). Модуль ещё не представлялся — сборки не знаем, молчим.
+      LEFT JOIN LATERAL (
+        SELECT (array_agg(t.min_build ORDER BY onec_build_parts(t.min_build) DESC))[1] AS needs_build,
+               count(*) AS build_waiting
+          FROM "1c_tasks" t
+         WHERE b.transport = 'module' AND b.module_build IS NOT NULL
+           AND t.base_id = b.id AND t.status = 'new' AND t.min_build IS NOT NULL
+           AND onec_build_parts(t.min_build) > onec_build_parts(b.module_build)
+      ) nb ON true
      WHERE b.id IN (SELECT base_id FROM "My Organizations" WHERE "ID" = ANY (v_orgs))
   ),
   w AS (
@@ -90,6 +115,8 @@ BEGIN
     'orgs', COALESCE((
       SELECT jsonb_agg(jsonb_build_object(
                'org_id', o."ID", 'base_id', b.id, 'transport', b.transport, 'state', b.state,
+               'module_build', b.module_build, 'needs_build', b.needs_build,
+               'build_waiting', b.build_waiting,
                'online', b.online,
                'last_seen', to_char(b.last_seen, 'YYYY-MM-DD"T"HH24:MI:SS'),
                'waiting', (SELECT count(*) FROM w WHERE w.org_id = o."ID"),
@@ -111,6 +138,7 @@ BEGIN
       SELECT jsonb_agg(jsonb_build_object(
                'base_id', b.id, 'title', b.title, 'hosting', b.hosting, 'transport', b.transport,
                'state', b.state, 'module_build', b.module_build, 'platform', b.platform,
+               'needs_build', b.needs_build, 'build_waiting', b.build_waiting,
                'file_mode', b.file_mode, 'online', b.online,
                'last_seen', to_char(b.last_seen, 'YYYY-MM-DD"T"HH24:MI:SS'),
                'queued', (SELECT count(*) FROM "1c_tasks" t WHERE t.base_id = b.id AND t.status = 'new'),
@@ -310,4 +338,5 @@ COMMIT;
 -- DROP FUNCTION IF EXISTS onec_tell_deciders(int, int, text);
 -- DROP FUNCTION IF EXISTS onec_app_status(text);
 -- DROP FUNCTION IF EXISTS onec_can_manage(int, int);
+-- DROP FUNCTION IF EXISTS onec_build_parts(text);
 -- ALTER TABLE "1c_bases" ALTER COLUMN transport DROP DEFAULT;

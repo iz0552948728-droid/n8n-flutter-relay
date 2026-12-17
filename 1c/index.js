@@ -204,8 +204,18 @@ function createGateway(opts = {}) {
     const r = await db.query('SELECT onec_app_status($1) AS r', [body.jwt]);
     const out = r.rows[0].r || {};
     if (out.status === 'unauthorized') throw new HttpError(401, { error: 'unauthorized' });
-    send(res, 200, { success: true, superadmin: out.superadmin === true, orgs: out.orgs || [], waiting: out.waiting || [],
-      bases: out.bases || null });
+    const orgs = (out.orgs || []).map(o => withMinBuild(o, o.waiting));
+    const bases = Array.isArray(out.bases) ? out.bases.map(b => withMinBuild(b, b.queued)) : null;
+    send(res, 200, { success: true, superadmin: out.superadmin === true, orgs, waiting: out.waiting || [], bases });
+  }
+
+  // Общий порог MIN_BUILD_1C: модуль старше него не получает ни одного задания (426), поэтому
+  // ждут все задания в очереди. Задания со своим min_build посчитала база (onec_app_status).
+  function withMinBuild(x, queued) {
+    if (!minBuild || x.transport !== 'module' || !x.module_build) return x;
+    if (q.compareBuild(x.module_build, minBuild) >= 0) return x;
+    const needs = x.needs_build && q.compareBuild(x.needs_build, minBuild) > 0 ? x.needs_build : minBuild;
+    return { ...x, needs_build: needs, build_waiting: Math.max(Number(x.build_waiting) || 0, Number(queued) || 0) };
   }
 
   // Кнопки раздела «1С»: код подключения, пауза, переезд, снять паузу, проведение (006_app_status.sql).
