@@ -419,6 +419,29 @@ test('статус 1С для приложения: свои организац�
     admin(`UPDATE "1c_bases" SET last_seen = localtimestamp - interval '10 minutes' WHERE id = ${ids.baseA}`);
     assert.equal((await status(`test-${member}`)).body.orgs[0].online, false);
 
+    // «Обновите модуль 1С»: задание ждёт сборку новее установленной (1.0.3).
+    assert.equal(m.body.orgs[0].needs_build, null);
+    const newer = Number(admin(`INSERT INTO "1c_tasks"(base_id, org_id, kind, payload, min_build, status, available_at)
+      VALUES (${ids.baseA}, ${ids.orgA}, 'post_document', '{}', '1.0.10', 'new', now() + interval '1 day') RETURNING id`));
+    try {
+      const nb = (await status(`test-${member}`)).body.orgs[0];
+      assert.equal(nb.module_build, '1.0.3');
+      assert.equal(nb.needs_build, '1.0.10');                                  // 1.0.10 новее 1.0.3
+      assert.equal(nb.build_waiting, 1);
+      // Модуль старше общего порога MIN_BUILD_1C (1.0.2): ждут все задания.
+      admin(`UPDATE "1c_bases" SET module_build = '1.0.1' WHERE id = ${ids.baseA}`);
+      const old = (await status(`test-${member}`)).body.orgs[0];
+      assert.equal(old.needs_build, '1.0.10');
+      assert.equal(old.build_waiting, 2);
+      admin(`UPDATE "1c_tasks" SET status = 'cancelled' WHERE id = ${newer}`);
+      const low = (await status(`test-${member}`)).body.orgs[0];
+      assert.equal(low.needs_build, '1.0.2');
+      assert.equal(low.build_waiting, 1);
+    } finally {
+      admin(`UPDATE "1c_tasks" SET status = 'cancelled' WHERE id = ${newer}`);
+      admin(`UPDATE "1c_bases" SET module_build = '1.0.3' WHERE id = ${ids.baseA}`);
+    }
+
     const s = await status(`test-${sa}`);
     assert.ok(s.body.orgs.length >= 3);                                        // суперадмин — все с базой
     const a = s.body.bases.find(b => b.base_id === ids.baseA);
