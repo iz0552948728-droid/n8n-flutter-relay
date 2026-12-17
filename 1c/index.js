@@ -208,7 +208,7 @@ function createGateway(opts = {}) {
       bases: out.bases || null });
   }
 
-  // Кнопки раздела «1С»: код подключения, пауза, переезд, снять паузу (006_app_status.sql).
+  // Кнопки раздела «1С»: код подключения, пауза, переезд, снять паузу, проведение (006_app_status.sql).
   // Код делает relay и отдаёт только в ответе этому пользователю; в базу — sha256.
   const allowManage = rateLimiter(30, 60000);
   async function routeAppManage(req, res) {
@@ -219,11 +219,12 @@ function createGateway(opts = {}) {
     const action = String(body.action || '');
     if (typeof body.jwt !== 'string' || !body.jwt) throw new HttpError(401, { error: 'unauthorized' });
     if (!Number.isInteger(org) || org <= 0) throw err.badRequest('org_id is required');
-    if (!['pair_code', 'pause', 'migrate', 'resume'].includes(action)) {
-      throw err.badRequest('action must be pair_code, pause, migrate or resume');
+    if (!['pair_code', 'pause', 'migrate', 'resume', 'post_mode'].includes(action)) {
+      throw err.badRequest('action must be pair_code, pause, migrate, resume or post_mode');
     }
     const code = action === 'pair_code' ? newPairCode() : null;
-    const opts = code ? { code_hash: sha256(code), hosting: body.hosting === 'ours' ? 'ours' : 'client' } : {};
+    const opts = code ? { code_hash: sha256(code), hosting: body.hosting === 'ours' ? 'ours' : 'client' }
+      : action === 'post_mode' ? { post_mode: String(body.post_mode || '') } : {};
     const r = await db.query('SELECT onec_manage($1, $2::int, $3, $4::jsonb) AS r',
       [body.jwt, org, action, JSON.stringify(opts)]);
     const out = r.rows[0].r || {};
