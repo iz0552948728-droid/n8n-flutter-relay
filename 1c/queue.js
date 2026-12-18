@@ -27,9 +27,12 @@ function createWaiters() {
   };
 }
 
-// Сборки сравниваются по числам через точку: 1.0.10 новее 1.0.9.
+// Сборки сравниваются по числам: 1.0.10 новее 1.0.9. Разделитель — любые нецифровые знаки,
+// поэтому годится и сборка с датой: 2026-12-18-b2 → 2026, 12, 18, 2 (18.12.2026). Часть
+// длиннее 9 цифр считается нулём. Так же сравнивает onec_build_parts в базе (007_build_parts.sql).
 function buildParts(b) {
-  return String(b || '').split('.').map(p => (/^\d{1,9}$/.test(p.trim()) ? Number(p) : 0));
+  return String(b || '').split(/[^0-9]+/).filter(p => p !== '')
+    .map(p => (p.length <= 9 ? Number(p) : 0));
 }
 function compareBuild(a, b) {
   const x = buildParts(a); const y = buildParts(b);
@@ -39,8 +42,11 @@ function compareBuild(a, b) {
   }
   return 0;
 }
-const buildSql = (e) => `(SELECT coalesce(array_agg(CASE WHEN p ~ '^\\d{1,9}$' THEN p::int ELSE 0 END ORDER BY o), '{}')
-                             FROM unnest(string_to_array(${e}, '.')) WITH ORDINALITY AS u(p, o))`;
+// Массивы разной длины в PostgreSQL сравниваются как {1,2} < {1,2,0}, а в compareBuild они равны;
+// для порога «не ниже» это не важно: недостающие части — нули, и {1,2} <= {1,2,0} верно.
+const buildSql = (e) => `(SELECT coalesce(array_agg(CASE WHEN length(p) <= 9 THEN p::int ELSE 0 END ORDER BY o), '{}')
+                             FROM unnest(regexp_split_to_array(coalesce(${e}, ''), '[^0-9]+')) WITH ORDINALITY AS u(p, o)
+                            WHERE p <> '')`;
 
 // Выдать до limit заданий базы. takenBy — id установки модуля или null (диспетчер http).
 // Одно задание не уйдёт дважды: FOR UPDATE SKIP LOCKED.

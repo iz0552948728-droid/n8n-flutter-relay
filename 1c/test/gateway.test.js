@@ -792,4 +792,28 @@ test('сравнение сборок', () => {
   assert.equal(compareBuild('1.0.10', '1.0.9'), 1);
   assert.equal(compareBuild('1.2', '1.2.0'), 0);
   assert.equal(compareBuild('', '1'), -1);
+  // Сборка с датой и буквами (модуль Яры): разделитель — любые нецифровые знаки.
+  assert.equal(compareBuild('2026-12-18-b2', '2026.12.18.2'), 0);
+  assert.equal(compareBuild('2026-12-18-b2', '2026-12-18-b10'), -1);
+  assert.equal(compareBuild('2026-12-19-b1', '2026-12-18-b9'), 1);
+  assert.equal(compareBuild('2026-12-18-b2', '1.0.12'), 1);
+  assert.equal(admin(`SELECT onec_build_parts('2026-12-18-b2')::text`), '{2026,12,18,2}');
+  assert.equal(admin(`SELECT onec_build_parts('1.0.10')::text`), '{1,0,10}');
+});
+
+test('tasks: сборка с датой сравнивается по числам', async () => {
+  const fit = addTask(ids.baseA, ids.orgA, { minBuild: '2026.12.18.2', user: false });
+  const later = addTask(ids.baseA, ids.orgA, { minBuild: '2026-12-19', user: false });
+  const before = mod.build;
+  mod.build = '2026-12-18-b2';
+  try {
+    const r = await call('GET', '/1c/tasks?wait=0');
+    const got = r.body.tasks.map(t => t.id);
+    assert.ok(got.includes(fit));
+    assert.ok(!got.includes(later));
+    for (const id of got) await call('POST', `/1c/tasks/${id}/result`, { ok: true });
+    admin(`UPDATE "1c_tasks" SET status = 'cancelled' WHERE id = ${later}`);
+  } finally {
+    mod.build = before;
+  }
 });
