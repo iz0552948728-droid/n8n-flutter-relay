@@ -16,10 +16,16 @@ const TICK_MS = 5000;
 const CALL_TIMEOUT_MS = 60000;
 const BACKOFF_MAX_MIN = 30;
 
+const CONTRACTORS_PATH = 'hs/Contractors/Contractors_Loading';
+// post_document     — документы (Purchases_Loading), контрагент из cp — см. prepareDocuments;
+// create_contractor — контрагент без документа: payload { cp } или сам cp, режим new;
+// advance_settle    — погашение авансового отчёта: payload { action: 'advance_settle', … } как есть,
+//                     успех — 200 с settled: true или 409 (уже погашен).
 const ENDPOINTS = {
   post_document: 'hs/Purchases/Purchases_Loading',
+  create_contractor: CONTRACTORS_PATH,
+  advance_settle: 'hs/Purchases/Purchases_Loading',
 };
-const CONTRACTORS_PATH = 'hs/Contractors/Contractors_Loading';
 
 function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = fetch }) {
   const base1c = String(url || '').replace(/\/+$/, '');
@@ -129,6 +135,45 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
     return { payload: Array.isArray(payload) ? out : out[0], created };
   }
 
+  // Задание create_contractor: тело Contractors_Loading из cp.
+  // → { payload, created } | { fail, created } | { done } (контрагент уже выбран из 1С)
+  function prepareContractor(payload) {
+    const created = { contractors: [] };
+    let cp;
+    try { cp = normalizeCp(payload && payload.cp ? payload.cp : payload); } catch (e) {
+      if (e instanceof CpError) return { fail: { message: e.message, detail: 'проверка контрагента' }, created };
+      throw e;
+    }
+    if (cp.mode === 'existing') {
+      return { done: { ok: true, document_id: cp.id, message: 'Контрагент уже есть в 1С', transport: 'http', created } };
+    }
+    if (cp.foreign) {
+      return { fail: { message: 'Иностранного контрагента база на старой связи не заводит: выберите его из 1С или заведите в 1С вручную',
+        detail: 'диспетчер http' }, created };
+    }
+    return { payload: contractorsLoadingBody(cp), created, cp };
+  }
+
+  // Успех задания по виду: у документа и контрагента — по словам 1С, у погашения — по коду и settled.
+  function outcome(kind, a, prep) {
+    if (kind === 'advance_settle') {
+      const b = a.body && typeof a.body === 'object' ? a.body : {};
+      const ok = (a.status === 200 && b.settled === true) || a.status === 409;
+      const message = ok ? (a.status === 409 ? 'Авансовый отчёт уже погашен' : 'Авансовый отчёт погашен')
+        : String(b.message || '').trim() || a.message;
+      return { ok, message };
+    }
+    if (kind === 'create_contractor') {
+      const ok = a.ok && Boolean(a.document_id);
+      if (ok && prep.cp) {
+        prep.created.contractors.push({ id: a.document_id, inn: prep.cp.inn, kpp: prep.cp.kpp, name: prep.cp.name_full,
+          action: /найден/i.test(a.raw) ? 'found' : 'created' });
+      }
+      return { ok, message: ok ? 'Контрагент записан в 1С' : 'Контрагент не заведён в 1С: ' + a.message };
+    }
+    return { ok: a.ok, message: a.message };
+  }
+
   async function runBase(baseId, publication) {
     if (busy.has(baseId) || stopped) return;
     busy.add(baseId);
@@ -142,7 +187,11 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
             message: `Задание вида «${task.kind}» выполняет только модуль 1С`, detail: 'диспетчер http' });
           continue;
         }
-        const prep = await prepareDocuments(publication, task.payload);
+        let prep;
+        if (task.kind === 'post_document') prep = await prepareDocuments(publication, task.payload);
+        else if (task.kind === 'create_contractor') prep = prepareContractor(task.payload);
+        else prep = { payload: task.payload, created: null };
+        if (prep.done) { await finish(task, prep.done); continue; }
         if (prep.unreachable) { await postpone(task, prep.unreachable); break; }
         if (prep.fail) {
           await finish(task, { ok: false, transport: 'http', created: prep.created, ...prep.fail });
@@ -151,16 +200,19 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
         const resp = await call(publication, ENDPOINTS[task.kind], prep.payload);
         const a = parse1cAnswer(resp);
         if (a.unreachable) { await postpone(task, a); break; }  // база лежит — остальные подождут
+        const o = outcome(task.kind, a, prep);
         await finish(task, {
           created: prep.created,
-          ok: a.ok,
+          ok: o.ok,
           document_id: a.document_id,
           number: a.number,
-          posted: a.ok,
-          message: a.message,
+          posted: task.kind === 'post_document' ? o.ok : undefined,
+          message: o.message,
           detail: a.detail,
           transport: 'http',
           answer_raw: a.raw,
+          http_status: a.status,   // код и тело ответа 1С — для «Адаптера записи в 1С» в n8n
+          answer: a.body,
         });
       }
     } catch (e) {

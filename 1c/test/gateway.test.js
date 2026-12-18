@@ -104,10 +104,12 @@ async function call(method, path, body, who = mod, extra = {}) {
 }
 const task = (id) => admin(`SELECT row_to_json(t) FROM "1c_tasks" t WHERE id = ${id}`);
 const taskRow = (id) => JSON.parse(task(id));
-function addTask(baseId, orgId, { kind = 'post_document', user = true, minBuild = null, payload = { doc: 'x' } } = {}) {
+function addTask(baseId, orgId, { kind = 'post_document', user = true, minBuild = null, payload = { doc: 'x' },
+  context = { handler: 'test' } } = {}) {
   const p = JSON.stringify(payload).replace(/'/g, "''");
+  const c = JSON.stringify(context).replace(/'/g, "''");
   return Number(admin(`INSERT INTO "1c_tasks"(base_id, org_id, kind, payload, result_id, created_by, min_build, context)
-    VALUES (${baseId}, ${orgId}, '${kind}', '${p}', 77, ${user ? ids.user : 'NULL'}, ${minBuild ? `'${minBuild}'` : 'NULL'}, '{"handler":"test"}') RETURNING id`));
+    VALUES (${baseId}, ${orgId}, '${kind}', '${p}', 77, ${user ? ids.user : 'NULL'}, ${minBuild ? `'${minBuild}'` : 'NULL'}, '${c}') RETURNING id`));
 }
 async function waitStatus(id, not = ['new', 'taken']) {
   for (let i = 0; i < 60 && not.includes(taskRow(id).status); i++) await sleep(100);
@@ -628,6 +630,80 @@ test('диспетчер http: контрагент из 1С — без Contract
   assert.equal(r2.status, 'failed');
   assert.match(r2.result.message, /^Контрагент не заведён в 1С: /);
   assert.equal(oneCCalls.length, 1);
+  gw._dispatcher.stop();
+});
+
+test('диспетчер http: в результате код и тело ответа 1С', async () => {
+  oneCReply = { status: 200, body: '"{\\"response\\":200,\\"error\\":false,\\"message\\":\\"; id 44444444-2222-3333-4444-555555555555 number 5 Успешно\\"}"' };
+  gw._dispatcher.start();
+  const id = addTask(ids.baseH, ids.orgH);
+  const row = await waitStatus(id);
+  assert.equal(row.status, 'done');
+  assert.equal(row.result.http_status, 200);
+  assert.deepEqual(row.result.answer, { response: 200, error: false, message: '; id 44444444-2222-3333-4444-555555555555 number 5 Успешно' });
+
+  oneCReply = { status: 409, body: 'Документ уже существует' };
+  const dup = addTask(ids.baseH, ids.orgH);
+  const r2 = await waitStatus(dup);
+  assert.equal(r2.status, 'failed');
+  assert.equal(r2.result.http_status, 409);
+  assert.equal(r2.result.answer, 'Документ уже существует');
+  gw._dispatcher.stop();
+});
+
+test('диспетчер http: create_contractor — Contractors_Loading, id контрагента в document_id', async () => {
+  contractorReply = { status: 200, body: '{"response":200,"error":false,"message":"; id 98e00757-f878-11f1-aa4c-345a60698421 inn 7814146280 результат создан Успешно "}' };
+  oneCCalls.length = 0;
+  gw._dispatcher.start();
+  const id = addTask(ids.baseH, ids.orgH, { kind: 'create_contractor',
+    payload: { cp: { mode: 'new', name: 'Ромашка', name_full: 'ООО «Ромашка»', inn: '7814146280', kpp: '781401001', category: 'Юридическое лицо' } } });
+  const row = await waitStatus(id);
+  assert.equal(row.status, 'done', JSON.stringify(row.result));
+  assert.equal(row.result.document_id, '98e00757-f878-11f1-aa4c-345a60698421');
+  assert.equal(row.result.created.contractors[0].action, 'created');
+  assert.equal(oneCCalls.length, 1);
+  assert.equal(oneCCalls[0].path, '/pubH/hs/Contractors/Contractors_Loading');
+  assert.equal(JSON.parse(oneCCalls[0].body)[0].nameFull, 'ООО «Ромашка»');
+
+  oneCCalls.length = 0;
+  const bad = addTask(ids.baseH, ids.orgH, { kind: 'create_contractor', payload: { mode: 'new', name_full: 'X', inn: '12' } });
+  assert.match((await waitStatus(bad)).result.message, /ИНН контрагента «12»/);
+  assert.equal(oneCCalls.length, 0);
+  gw._dispatcher.stop();
+});
+
+test('диспетчер http: advance_settle — 200 settled и 409 успех, иначе отказ с текстом 1С', async () => {
+  oneCCalls.length = 0;
+  gw._dispatcher.start();
+  const body = { action: 'advance_settle', ao_id: '55555555-2222-3333-4444-555555555555', mode: 'cash', topup: '84.01' };
+  oneCReply = { status: 200, body: '{"settled":true,"rko":{"number":"12"},"shortage":0}' };
+  const a = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'advance_settle', payload: body }));
+  assert.equal(a.status, 'done', JSON.stringify(a.result));
+  assert.equal(a.result.answer.rko.number, '12');
+  assert.equal(oneCCalls[0].path, '/pubH/hs/Purchases/Purchases_Loading');
+  assert.deepEqual(JSON.parse(oneCCalls[0].body), body);
+
+  oneCReply = { status: 409, body: '{"settled":true,"rko":{"number":"12"}}' };
+  assert.equal((await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'advance_settle', payload: body }))).status, 'done');
+
+  oneCReply = { status: 200, body: '{"settled":false,"message":"Не хватает наличных: 150,00"}' };
+  const c = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'advance_settle', payload: body }));
+  assert.equal(c.status, 'failed');
+  assert.equal(c.result.message, 'Не хватает наличных: 150,00');
+  gw._dispatcher.stop();
+});
+
+test('context.notify = false: результат отмечен без вебхука n8n, ожидание его получает', async () => {
+  oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"; id 66666666-2222-3333-4444-555555555555 number 6 Успешно"}' };
+  n8nCalls.length = 0;
+  const id = addTask(ids.baseH, ids.orgH, { context: { notify: false, adapter: true } });
+  gw._dispatcher.start();
+  const r = await (await fetch(gwUrl + '/1c/n8n/wait', { method: 'POST', headers: { 'X-Relay-Key': 'rk' },
+    body: JSON.stringify({ task_id: id, timeout: 5 }) })).json();
+  assert.equal(r.final, true);
+  assert.equal(r.timed_out, false);
+  assert.equal(r.result.http_status, 200);
+  assert.equal(n8nCalls.filter(c => c.body.task_id === id).length, 0);
   gw._dispatcher.stop();
 });
 
