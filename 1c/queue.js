@@ -50,12 +50,16 @@ const buildSql = (e) => `(SELECT coalesce(array_agg(CASE WHEN length(p) <= 9 THE
 
 // Выдать до limit заданий базы. takenBy — id установки модуля или null (диспетчер http).
 // Одно задание не уйдёт дважды: FOR UPDATE SKIP LOCKED.
-async function takeTasks(db, { baseId, limit, build, takenBy }) {
+// anyBuild (23.12.2026) — min_build не проверять: это сборка модуля, а диспетчер http шлёт задание
+// в опубликованные сервисы базы, где модуля нет. Иначе задания action / payroll / read со сборкой
+// для модуля у баз на http не уходили бы никогда.
+async function takeTasks(db, { baseId, limit, build, takenBy, anyBuild = false }) {
   const r = await db.query(
     `WITH picked AS (
         SELECT id FROM "1c_tasks"
          WHERE base_id = $1 AND status = 'new' AND available_at <= now()
-           AND (min_build IS NULL OR ($3::text IS NOT NULL AND ${buildSql('min_build')} <= ${buildSql('$3::text')}))
+           AND (min_build IS NULL OR $5::boolean
+                OR ($3::text IS NOT NULL AND ${buildSql('min_build')} <= ${buildSql('$3::text')}))
          ORDER BY id
          LIMIT $2
          FOR UPDATE SKIP LOCKED
@@ -73,7 +77,7 @@ async function takeTasks(db, { baseId, limit, build, takenBy }) {
                (SELECT o."INN_ORG" FROM "My Organizations" o WHERE o."ID" = t.org_id) AS org_inn,
                (SELECT NULLIF(trim(o."KPP_ORG"::text), '') FROM "My Organizations" o WHERE o."ID" = t.org_id) AS org_kpp,
                t.result`,
-    [baseId, limit, takenBy === null ? null : (build || ''), takenBy],
+    [baseId, limit, takenBy === null ? null : (build || ''), takenBy, anyBuild === true],
   );
   return r.rows.sort((a, b) => a.id - b.id);
 }

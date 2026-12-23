@@ -219,7 +219,7 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
     busy.add(baseId);
     try {
       for (;;) {
-        const [task] = await takeTasks(db, { baseId, limit: 1, build: null, takenBy: null });
+        const [task] = await takeTasks(db, { baseId, limit: 1, build: null, takenBy: null, anyBuild: true });
         if (!task) break;
         task.base_id = baseId;
         if (!ENDPOINTS[task.kind]) {
