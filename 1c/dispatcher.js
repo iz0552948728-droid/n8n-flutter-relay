@@ -24,12 +24,40 @@ const CONTRACTORS_PATH = 'hs/Contractors/Contractors_Loading';
 // action            — чтение и служебные действия II_Purchases (check, contracts, receipt_contracts,
 //                     month_status, close_month, …): payload { action, … } как есть. Задание выполнено,
 //                     если 1С ответила кодом ниже 400; смысл ответа разбирает n8n по http_status и answer.
+// payroll           — запись зарплаты (Payroll/Payrolls_Loading): payload — тело как есть (начисление
+//                     или отпуск). Выполнено, если код ниже 400; смысл ответа — у n8n.
+// read              — чтение HTTP-сервисов зарплаты GET-запросом: payload { path, query }, path — из READ_PATH
+//                     (Employees, Payrolls, Payroll, Payroll/<id>). Выполнено, если код ниже 400.
 const ENDPOINTS = {
   post_document: 'hs/Purchases/Purchases_Loading',
   create_contractor: CONTRACTORS_PATH,
   advance_settle: 'hs/Purchases/Purchases_Loading',
   action: 'hs/Purchases/Purchases_Loading',
+  payroll: 'hs/Payroll/Payrolls_Loading',
+  read: 'hs',
 };
+const READ_PATH = /^(Employees|Payrolls|Payroll)(\/[A-Za-z0-9-]{1,64})?$/;
+const READ_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,31}$/;
+
+// Задание read → адрес GET без публикации: hs/<path>?<query>. Неверное — { fail }.
+function readTarget(payload) {
+  const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+  const path = String(p.path || '').trim().replace(/^\/+|\/+$/g, '');
+  if (!READ_PATH.test(path)) {
+    return { fail: { message: `Задание read: путь «${path}» не из разрешённых (Employees, Payrolls, Payroll, Payroll/<id>)`,
+      detail: 'диспетчер http' } };
+  }
+  const q = p.query && typeof p.query === 'object' && !Array.isArray(p.query) ? p.query : {};
+  const parts = [];
+  for (const [k, v] of Object.entries(q)) {
+    if (!READ_KEY.test(k) || (v !== null && typeof v === 'object')) {
+      return { fail: { message: `Задание read: параметр «${k}» не подходит`, detail: 'диспетчер http' } };
+    }
+    if (v === null || v === undefined || v === '') continue;
+    parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(v)));
+  }
+  return { path: 'hs/' + path + (parts.length ? '?' + parts.join('&') : '') };
+}
 
 function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = fetch }) {
   const base1c = String(url || '').replace(/\/+$/, '');
@@ -39,19 +67,21 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
   let timer = null;
   let stopped = false;
 
+  // payload === undefined — GET без тела (задание read).
   async function call(publication, path, payload) {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
+    const get = payload === undefined;
     try {
       const r = await fetchImpl(`${base1c}/${encodeURIComponent(publication)}/${path}`, {
-        method: 'POST',
+        method: get ? 'GET' : 'POST',
         headers: {
           Authorization: auth,
           'User-Agent': '1C+Enterprise/8.3',
           Accept: '*/*',
-          'Content-Type': 'text/plain;charset=UTF-8',
+          ...(get ? {} : { 'Content-Type': 'text/plain;charset=UTF-8' }),
         },
-        body: JSON.stringify(payload),
+        ...(get ? {} : { body: JSON.stringify(payload) }),
         signal: ctrl.signal,
       });
       return { status: r.status, text: await r.text() };
@@ -167,7 +197,7 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
         : String(b.message || '').trim() || a.message;
       return { ok, message };
     }
-    if (kind === 'action') {
+    if (kind === 'action' || kind === 'payroll' || kind === 'read') {
       const b = a.body && typeof a.body === 'object' ? a.body : {};
       const ok = a.status >= 200 && a.status < 400;
       const text = String(b.message ?? b.Message ?? '').trim();
@@ -203,6 +233,9 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
         else if (task.kind === 'action' && !(task.payload && typeof task.payload === 'object'
           && !Array.isArray(task.payload) && String(task.payload.action || '').trim())) {
           prep = { fail: { message: 'Задание action без поля action в payload', detail: 'диспетчер http' }, created: null };
+        } else if (task.kind === 'read') {
+          const t = readTarget(task.payload);
+          prep = t.fail ? { fail: t.fail, created: null } : { path: t.path, payload: undefined, created: null };
         } else prep = { payload: task.payload, created: null };
         if (prep.done) { await finish(task, prep.done); continue; }
         if (prep.unreachable) { await postpone(task, prep.unreachable); break; }
@@ -210,7 +243,7 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
           await finish(task, { ok: false, transport: 'http', created: prep.created, ...prep.fail });
           continue;
         }
-        const resp = await call(publication, ENDPOINTS[task.kind], prep.payload);
+        const resp = await call(publication, prep.path || ENDPOINTS[task.kind], prep.payload);
         const a = parse1cAnswer(resp);
         if (a.unreachable) { await postpone(task, a); break; }  // база лежит — остальные подождут
         const o = outcome(task.kind, a, prep);
