@@ -169,6 +169,7 @@ test('tasks: длинный опрос просыпается от NOTIFY и в�
   const t = r.body.tasks[0];
   assert.equal(t.id, id);
   assert.equal(t.org_inn, '7700000001');
+  assert.equal(t.org_kpp, '770001001');
   assert.ok(t.lease_seconds > 290 && t.lease_seconds <= 300);
   assert.deepEqual(t.payload, { doc: 'x' });
   assert.equal(r.body.active, true); // есть незакрытое задание человека

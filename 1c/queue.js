@@ -71,6 +71,7 @@ async function takeTasks(db, { baseId, limit, build, takenBy }) {
                to_char(t.lease_until, 'YYYY-MM-DD"T"HH24:MI:SS') AS lease_until,
                extract(epoch FROM t.lease_until - now())::int AS lease_seconds,
                (SELECT o."INN_ORG" FROM "My Organizations" o WHERE o."ID" = t.org_id) AS org_inn,
+               (SELECT NULLIF(trim(o."KPP_ORG"::text), '') FROM "My Organizations" o WHERE o."ID" = t.org_id) AS org_kpp,
                t.result`,
     [baseId, limit, takenBy === null ? null : (build || ''), takenBy],
   );
@@ -162,6 +163,7 @@ function taskForModule(t) {
     id: t.id,
     kind: t.kind,
     org_inn: t.org_inn,
+    org_kpp: t.org_kpp || null,   // при двух карточках с одним ИНН 1С выбирает организацию по КПП
     post: t.post,
     lease_until: t.lease_until,
     lease_seconds: t.lease_seconds,
