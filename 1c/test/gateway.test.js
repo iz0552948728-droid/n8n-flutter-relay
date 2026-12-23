@@ -169,6 +169,7 @@ test('tasks: длинный опрос просыпается от NOTIFY и в�
   const t = r.body.tasks[0];
   assert.equal(t.id, id);
   assert.equal(t.org_inn, '7700000001');
+  assert.equal(t.org_kpp, '770001001');
   assert.ok(t.lease_seconds > 290 && t.lease_seconds <= 300);
   assert.deepEqual(t.payload, { doc: 'x' });
   assert.equal(r.body.active, true); // есть незакрытое задание человека
@@ -840,8 +841,7 @@ test('модуль у базы на http получает пустой спис�
   assert.equal(r.body.tasks.length, 0);
 });
 
-test('sync — 501, неизвестный путь — 404, большое тело — 413', async () => {
-  assert.equal((await call('POST', '/1c/sync', {})).status, 501);
+test('неизвестный путь — 404, большое тело — 413', async () => {
   assert.equal((await call('GET', '/1c/whatever')).status, 404);
   const big = await fetch(gwUrl + '/1c/pair', { method: 'POST', body: 'x'.repeat(1024 * 1024 + 10) });
   assert.equal(big.status, 413);
@@ -887,4 +887,135 @@ test('tasks: сборка с датой сравнивается по числа
   } finally {
     mod.build = before;
   }
+});
+
+// ── этап 2: копия справочников ───────────────────────────────────────────
+const g = (n) => `aaaaaaaa-0000-4000-8000-${String(n).padStart(12, '0')}`;
+const cpRow = (n, extra = {}) => ({
+  'Ссылка': { id: g(n), name: `Контрагент ${n}`, code: String(n) }, 'ВерсияДанных': `v${n}`,
+  'ПометкаУдаления': false, 'Наименование': `К${n}`, 'НаименованиеПолное': `ООО «Контрагент ${n}»`,
+  'ИНН': `78000000${String(n).padStart(2, '0')}`, 'КПП': '780001001', ...extra,
+});
+const md5 = s => crypto.createHash('md5').update(s).digest('hex');
+const checkOf = (rows) => ({
+  count: rows.length,
+  hash: md5(rows.map(r => `${r.id}:${r.v}`).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).join('\n')),
+});
+const cp = (n) => admin(`SELECT row_to_json(c) FROM "CounterParties" c WHERE "ID" = '${g(n)}'`);
+
+test('sync: hello просит полные выгрузки по порядку, полная — порциями, конец убирает лишнее', async () => {
+  const h = await call('POST', '/1c/hello', {});
+  assert.deepEqual(h.body.sync.map(x => x.object).slice(0, 2), ['counterparties', 'contracts']);
+  assert.ok(h.body.sync.every(x => x.mode === 'full'));
+
+  // Лишний контрагент из прошлой копии: после полной выгрузки его быть не должно.
+  admin(`INSERT INTO "1c_catalog"(base_id, object, id_1c, version, data)
+         VALUES (${ids.baseA}, 'counterparties', '${g(99)}', 'old', '{}')`);
+  admin(`INSERT INTO "CounterParties"("ID","Title_CP","INN_CP","KPP_CP","ORG_ID")
+         VALUES ('${g(99)}', ARRAY['Старый'], '1', '0', ARRAY['${ids.orgA}','${ids.orgA2}'])`);
+  const sid = crypto.randomUUID();
+  const p0 = await call('POST', '/1c/sync', { object: 'counterparties', mode: 'full', sync_id: sid, part: 0, rows: [cpRow(1), cpRow(2)] });
+  assert.equal(p0.status, 200, JSON.stringify(p0.body));
+  assert.equal(p0.body.accepted, 2);
+  // Ответ потерялся — повтор той же порции принимается.
+  assert.equal((await call('POST', '/1c/sync', { object: 'counterparties', mode: 'full', sync_id: sid, part: 0, rows: [cpRow(1), cpRow(2)] })).status, 200);
+  assert.equal((await call('POST', '/1c/sync', { object: 'counterparties', mode: 'full', sync_id: sid, part: 1, rows: [cpRow(3)] })).status, 200);
+  // Пропуск порции и чужой sync_id — bad_sync.
+  const skip = await call('POST', '/1c/sync', { object: 'counterparties', mode: 'full', sync_id: sid, part: 3, rows: [] });
+  assert.equal(skip.status, 400);
+  assert.equal(skip.body.error, 'bad_sync');
+  assert.equal((await call('POST', '/1c/sync', { object: 'counterparties', mode: 'full', sync_id: crypto.randomUUID(), part: 2, rows: [] })).body.error, 'bad_sync');
+  // Пока полная не закончена, hello о ней не просит заново.
+  assert.ok(!(await call('POST', '/1c/hello', {})).body.sync.some(x => x.object === 'counterparties'));
+  const last = await call('POST', '/1c/sync', {
+    object: 'counterparties', mode: 'full', sync_id: sid, part: 2, last: true,
+    rows: [cpRow(4, { 'ПометкаУдаления': true })],
+  });
+  assert.equal(last.status, 200, JSON.stringify(last.body));
+  assert.equal(last.body.removed, 1);
+
+  assert.equal(admin(`SELECT count(*) FROM "1c_catalog" WHERE base_id = ${ids.baseA} AND object = 'counterparties'`), '4');
+  const c1 = JSON.parse(cp(1));
+  assert.deepEqual(c1.Title_CP, ['ООО «Контрагент 1»']);
+  assert.equal(c1.INN_CP, '7800000001');
+  assert.deepEqual(c1.ORG_ID.sort(), [String(ids.orgA), String(ids.orgA2)].sort());
+  assert.equal(cp(4), '', 'помеченный на удаление в CounterParties не заводится');
+  assert.equal(cp(99), '', 'удалённый в 1С убран');
+  const st = JSON.parse(admin(`SELECT row_to_json(s) FROM "1c_sync_state" s WHERE base_id = ${ids.baseA} AND object = 'counterparties'`));
+  assert.equal(st.rows_count, 4);
+  assert.equal(st.full_sync_id, null);
+  assert.ok(st.last_full);
+  // Хэш копии — тот же, что посчитает модуль.
+  assert.equal(st.checksum, checkOf([1, 2, 3, 4].map(n => ({ id: g(n), v: `v${n}` }))).hash);
+});
+
+test('sync: изменения — переименование псевдонимом, пометка и удаление отвязывают', async () => {
+  // Контрагент 2 привязан ещё к организации другой базы — после удаления он остаётся у неё.
+  admin(`UPDATE "CounterParties" SET "ORG_ID" = "ORG_ID" || ARRAY['${ids.orgH}'] WHERE "ID" = '${g(2)}'`);
+  const r = await call('POST', '/1c/sync', {
+    object: 'counterparties', mode: 'changes',
+    rows: [cpRow(1, { 'ВерсияДанных': 'v1b', 'НаименованиеПолное': 'ООО «Новое имя»' }),
+           cpRow(3, { 'ВерсияДанных': 'v3b', 'ПометкаУдаления': true })],
+    removed: [g(2)],
+  });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(JSON.parse(cp(1)).Title_CP, ['ООО «Контрагент 1»', 'ООО «Новое имя»']);
+  assert.equal(cp(3), '');
+  assert.deepEqual(JSON.parse(cp(2)).ORG_ID, [String(ids.orgH)]);
+  assert.equal(admin(`SELECT count(*) FROM "1c_catalog" WHERE base_id = ${ids.baseA} AND object = 'counterparties'`), '3');
+  // Ошибки строк — 400 с номером строки.
+  const bad = await call('POST', '/1c/sync', { object: 'counterparties', mode: 'changes', rows: [cpRow(5), { 'Ссылка': 'x' }] });
+  assert.equal(bad.status, 400);
+  assert.match(bad.body.message, /rows\[1\]/);
+  assert.equal((await call('POST', '/1c/sync', { object: 'planets', mode: 'changes', rows: [] })).status, 400);
+  const many = await call('POST', '/1c/sync', { object: 'counterparties', mode: 'changes', rows: Array.from({ length: 1001 }, (_, i) => cpRow(i)) });
+  assert.equal(many.status, 413);
+});
+
+test('sync: сверка в hello — сошлась молчит, не сошлась — просит полную', async () => {
+  const now = [{ id: g(1), v: 'v1b' }, { id: g(3), v: 'v3b' }, { id: g(4), v: 'v4' }];
+  let h = await call('POST', '/1c/hello', { checks: [{ object: 'counterparties', ...checkOf(now) }] });
+  assert.ok(!h.body.sync.some(x => x.object === 'counterparties'));
+  assert.equal(admin(`SELECT check_ok FROM "1c_sync_state" WHERE base_id = ${ids.baseA} AND object = 'counterparties'`), 't');
+  h = await call('POST', '/1c/hello', { checks: [{ object: 'counterparties', ...checkOf(now.slice(1)) }] });
+  assert.equal(h.body.sync[0].object, 'counterparties');
+  assert.equal(admin(`SELECT check_ok::text || ' ' || full_requested::text FROM "1c_sync_state" WHERE base_id = ${ids.baseA} AND object = 'counterparties'`), 'false true');
+});
+
+test('sync: договоры раскладываются по организации — после выгрузки организаций', async () => {
+  const k = (n, org) => ({
+    'Ссылка': { id: g(100 + n) }, 'ВерсияДанных': `k${n}`, 'ПометкаУдаления': false,
+    'Владелец': { id: g(1), name: 'К1' }, 'Организация': { id: g(500 + org) },
+    'Номер': `Д-${n}`, 'Дата': '2026-03-01T00:00:00', 'Наименование': `Договор ${n}`, 'ВидДоговора': 'СПоставщиком',
+  });
+  const sid = crypto.randomUUID();
+  const r = await call('POST', '/1c/sync', { object: 'contracts', mode: 'full', sync_id: sid, part: 0, last: true, rows: [k(1, 1), k(2, 2)] });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  // У базы А две организации, справочника организаций ещё нет — договоры только в копии.
+  assert.equal(admin(`SELECT count(*) FROM "1c_contracts" WHERE id_1c IN ('${g(101)}', '${g(102)}')`), '0');
+  const o = await call('POST', '/1c/sync', {
+    object: 'orgs', mode: 'full', sync_id: crypto.randomUUID(), part: 0, last: true,
+    rows: [{ 'Ссылка': { id: g(501) }, 'ВерсияДанных': 'o1', 'ИНН': '7700000001', 'КПП': '770001001' },
+           { 'Ссылка': { id: g(502) }, 'ВерсияДанных': 'o2', 'ИНН': '770000000002' }],
+  });
+  assert.equal(o.status, 200, JSON.stringify(o.body));
+  assert.equal(admin(`SELECT org_id || ' ' || cp_id || ' ' || number || ' ' || date || ' ' || kind FROM "1c_contracts" WHERE id_1c = '${g(101)}'`),
+    `${ids.orgA} ${g(1)} Д-1 2026-03-01 СПоставщиком`);
+  assert.equal(admin(`SELECT org_id FROM "1c_contracts" WHERE id_1c = '${g(102)}'`), String(ids.orgA2));
+  // Договор удалили в 1С — уходит и из "1c_contracts".
+  await call('POST', '/1c/sync', { object: 'contracts', mode: 'changes', rows: [], removed: [g(102)] });
+  assert.equal(admin(`SELECT count(*) FROM "1c_contracts" WHERE id_1c = '${g(102)}'`), '0');
+});
+
+test('sync: новая действующая установка — копию просим собрать заново', async () => {
+  admin(`UPDATE "1c_sync_state" SET full_requested = false WHERE base_id = ${ids.baseA}`);
+  // Запись той же действующей установки — не повод.
+  admin(`UPDATE "1c_instances" SET status = 'active' WHERE base_id = ${ids.baseA} AND status = 'active'`);
+  assert.equal(admin(`SELECT bool_or(full_requested) FROM "1c_sync_state" WHERE base_id = ${ids.baseA}`), 'f');
+  // Установка стала действующей (переезд, новый код).
+  const inst = admin(`SELECT id FROM "1c_instances" WHERE base_id = ${ids.baseA} AND status = 'active'`);
+  admin(`UPDATE "1c_instances" SET status = 'retired' WHERE id = ${inst}`);
+  admin(`UPDATE "1c_instances" SET status = 'active' WHERE id = ${inst}`);
+  assert.equal(admin(`SELECT bool_and(full_requested) FROM "1c_sync_state" WHERE base_id = ${ids.baseA}`), 't');
+  admin(`UPDATE "1c_sync_state" SET full_requested = false WHERE base_id = ${ids.baseA}`);
 });

@@ -18,6 +18,16 @@ CREATE TABLE "My Organizations" (
   "Contractors_Link" text,
   "1C_single_user" boolean NOT NULL DEFAULT false
 );
+-- 23.12.2026: контрагенты (008_sync.sql пишет копию из 1С сюда, как «GetCounterParties Worker»).
+CREATE TABLE "CounterParties" (
+  "ID" uuid PRIMARY KEY,
+  "Created_at" timestamp,
+  "Updated_at" timestamp,
+  "Title_CP" text[],
+  "INN_CP" text,
+  "KPP_CP" text,
+  "ORG_ID" text[]
+);
 CREATE TABLE "Results" (
   "Result_ID" serial PRIMARY KEY,
   status smallint DEFAULT 1,
