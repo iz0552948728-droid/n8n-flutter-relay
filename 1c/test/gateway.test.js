@@ -229,6 +229,15 @@ test('result модуля: код и тело ответа, как у HTTP-се�
   const row2 = taskRow(id2).result;
   assert.equal(row2.http_status, undefined);
   assert.equal(row2.answer, 'id 4f8c403b');
+
+  // Большой ответ (check на 1500 операций) доходит объектом, не обрезанной строкой.
+  const id3 = addTask(ids.baseA, ids.orgA, { user: false });
+  await call('GET', '/1c/tasks?wait=0');
+  const items = Array.from({ length: 1500 }, (_, i) => ({ key: 'k' + i, found: 'id', ref: '88888888-2222-3333-4444-555555555555',
+    posted: true, deleted: false, number1c: '0000-00' + i, date1c: '2026-12-10', error: '' }));
+  assert.ok(JSON.stringify(items).length > 100000);
+  await call('POST', `/1c/tasks/${id3}/result`, { ok: true, http_status: 200, answer: { items, response: 200 } });
+  assert.equal(taskRow(id3).result.answer.items.length, 1500);
 });
 
 test('tasks: задание для новой сборки старой не выдаётся; сборка ниже MIN_BUILD_1C — 426', async () => {
@@ -785,6 +794,12 @@ test('диспетчер http: payroll — тело как есть в Payrolls_
   const e = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'read', payload: { path: 'Payrolls', query: { 'a&b': 1 } } }));
   assert.equal(e.status, 'failed');
   assert.equal(oneCCalls.length, 0);
+
+  // Сборка модуля (min_build) диспетчеру http не помеха: в опубликованных сервисах модуля нет.
+  oneCReply = { status: 200, body: '[{"Payrolls":[{"id":"p1"}]}]' };
+  const f = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'read', minBuild: '2026-12-23-b8', payload: { path: 'Payrolls' } }));
+  assert.equal(f.status, 'done', JSON.stringify(f.result));
+  assert.equal(f.result.answer[0].Payrolls[0].id, 'p1');
   gw._dispatcher.stop();
 });
 

@@ -102,9 +102,20 @@ function parse1cAnswer({ status = 0, text = '', netError = '' }) {
 }
 
 // Ответ 1С целиком для n8n: объект — если не слишком большой, иначе текст с обрезкой.
-const BODY_MAX = 20000;
+// 23.12.2026: 900 000 знаков, как предел ответа модуля (больше модуль отказывает 413). При 20 000
+// списки зарплаты и проверка check на 1500 операций доходили обрезанной строкой, не JSON.
+const BODY_MAX = 900000;
+// Массив (чтения зарплаты по http отдают [ { … } ]) — тоже как есть, не текстом: иначе адаптер
+// отдавал n8n { data: "текст" } вместо списка.
 function answerBody(oneC, text) {
-  if (oneC && JSON.stringify(oneC).length <= BODY_MAX) return oneC;
+  let v = oneC;
+  if (!v) {
+    try {
+      const p = JSON.parse(String(text || '').replace(/^\uFEFF/, '').trim());
+      if (Array.isArray(p)) v = p;
+    } catch (_) { /* не JSON — текстом */ }
+  }
+  if (v && JSON.stringify(v).length <= BODY_MAX) return v;
   return String(text || '').replace(/^\uFEFF/, '').slice(0, BODY_MAX);
 }
 
