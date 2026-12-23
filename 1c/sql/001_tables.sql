@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS "1c_tasks" (
   id            bigserial PRIMARY KEY,
   base_id       int NOT NULL REFERENCES "1c_bases"(id),
   org_id        int NOT NULL REFERENCES "My Organizations"("ID"),
-  kind          text NOT NULL,       -- post_document, create_contractor, advance_settle, action, close_month, reconcile, snapshot, refresh
+  kind          text NOT NULL,       -- post_document, create_contractor, advance_settle, action, payroll, read, close_month, reconcile, snapshot, refresh
   payload       jsonb NOT NULL,      -- для документа: то же, что сейчас уходит в Post to 1C
   result_id     int,                 -- "Results"."Result_ID", если задание про документ (без FK: Results чистятся)
   min_build     text,                -- минимальная сборка модуля

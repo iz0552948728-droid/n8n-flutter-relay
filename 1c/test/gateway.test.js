@@ -52,7 +52,7 @@ test.before(async () => {
     res.end('{}');
   });
   oneC = await listen(async (req, res) => {
-    oneCCalls.push({ path: req.url, auth: req.headers.authorization, body: await readBody(req) });
+    oneCCalls.push({ path: req.url, method: req.method, auth: req.headers.authorization, body: await readBody(req) });
     const reply = req.url.includes('Contractors_Loading') ? contractorReply : oneCReply;
     res.writeHead(reply.status, { 'Content-Type': 'application/json' });
     res.end(reply.body);
@@ -743,6 +743,46 @@ test('диспетчер http: action — тело как есть, успех �
   const c = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'action', payload: { contractor_id: 'x' } }));
   assert.equal(c.status, 'failed');
   assert.match(c.result.message, /без поля action/);
+  assert.equal(oneCCalls.length, 0);
+  gw._dispatcher.stop();
+});
+
+test('диспетчер http: payroll — тело как есть в Payrolls_Loading, read — GET по разрешённому пути', async () => {
+  oneCCalls.length = 0;
+  gw._dispatcher.start();
+  const body = [{ doc: 'Отпуск', Employeeid: 'e1', start: '01.12.2026 0:00:00', end: '14.12.2026 0:00:00' }];
+  oneCReply = { status: 200, body: '\uFEFF{"message":"; id 88888888-2222-3333-4444-555555555555 number 7 результат создан Успешно","vacation":{"number":"7"}}' };
+  const a = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'payroll', payload: body }));
+  assert.equal(a.status, 'done', JSON.stringify(a.result));
+  assert.equal(a.result.answer.vacation.number, '7');
+  assert.equal(oneCCalls[0].path, '/pubH/hs/Payroll/Payrolls_Loading');
+  assert.equal(oneCCalls[0].method, 'POST');
+  assert.deepEqual(JSON.parse(oneCCalls[0].body), body);
+
+  oneCCalls.length = 0;
+  oneCReply = { status: 200, body: '{"Employees":[{"id":"e1","name":"Иванов И. И."}]}' };
+  const b = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'read',
+    payload: { path: 'Employees', query: { working: 1, inn: '7700000003', kpp: '' } } }));
+  assert.equal(b.status, 'done', JSON.stringify(b.result));
+  assert.equal(b.result.answer.Employees[0].id, 'e1');
+  assert.equal(oneCCalls[0].method, 'GET');
+  // jsonb хранит ключи по-своему — порядок параметров не важен
+  assert.equal(oneCCalls[0].path, '/pubH/hs/Employees?inn=7700000003&working=1');
+  assert.equal(oneCCalls[0].body, '');
+
+  oneCCalls.length = 0;
+  oneCReply = { status: 404, body: '{"message":"Документ не найден"}' };
+  const c = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'read', payload: { path: 'Payroll/88888888-2222-3333-4444-555555555555' } }));
+  assert.equal(c.status, 'failed');
+  assert.equal(c.result.http_status, 404);
+  assert.equal(oneCCalls[0].path, '/pubH/hs/Payroll/88888888-2222-3333-4444-555555555555');
+
+  oneCCalls.length = 0;
+  const d = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'read', payload: { path: 'Purchases/../Admin' } }));
+  assert.equal(d.status, 'failed');
+  assert.match(d.result.message, /не из разрешённых/);
+  const e = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'read', payload: { path: 'Payrolls', query: { 'a&b': 1 } } }));
+  assert.equal(e.status, 'failed');
   assert.equal(oneCCalls.length, 0);
   gw._dispatcher.stop();
 });
