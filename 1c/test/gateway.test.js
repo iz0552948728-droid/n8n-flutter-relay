@@ -721,6 +721,37 @@ test('диспетчер http: advance_settle — 200 settled и 409 успех,
   gw._dispatcher.stop();
 });
 
+test('диспетчер http: action — тело как есть, успех по коду ниже 400, без action отказ', async () => {
+  oneCCalls.length = 0;
+  gw._dispatcher.start();
+  const body = { action: 'contracts', contractor_id: '77777777-2222-3333-4444-555555555555', operation: 'credit' };
+  oneCReply = { status: 200, body: '{"contracts":[{"id":"c1","number":"12"}],"message":"найдено 1"}' };
+  const a = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'action', payload: body }));
+  assert.equal(a.status, 'done', JSON.stringify(a.result));
+  assert.equal(a.result.http_status, 200);
+  assert.equal(a.result.answer.contracts[0].number, '12');
+  assert.equal(oneCCalls[0].path, '/pubH/hs/Purchases/Purchases_Loading');
+  assert.deepEqual(JSON.parse(oneCCalls[0].body), body);
+
+  oneCReply = { status: 400, body: '{"message":"Неизвестное действие"}' };
+  const b = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'action', payload: body }));
+  assert.equal(b.status, 'failed');
+  assert.equal(b.result.message, 'Неизвестное действие');
+  assert.equal(b.result.http_status, 400);
+
+  oneCCalls.length = 0;
+  const c = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'action', payload: { contractor_id: 'x' } }));
+  assert.equal(c.status, 'failed');
+  assert.match(c.result.message, /без поля action/);
+  assert.equal(oneCCalls.length, 0);
+  gw._dispatcher.stop();
+});
+
+test('разбор ответа 1С: номер — только слово с цифрой', () => {
+  assert.equal(parse1cAnswer({ status: 200, text: '{"message":"; id 11111111-2222-3333-4444-555555555555 number 0001-17 Успешно"}' }).number, '0001-17');
+  assert.equal(parse1cAnswer({ status: 200, text: '{"message":"; id 00000000-0000-0000-0000-000000000000 number результат не создан Ошибка"}' }).number, null);
+});
+
 test('context.notify = false: результат отмечен без вебхука n8n, ожидание его получает', async () => {
   oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"; id 66666666-2222-3333-4444-555555555555 number 6 Успешно"}' };
   n8nCalls.length = 0;
