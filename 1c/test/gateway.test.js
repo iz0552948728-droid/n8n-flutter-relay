@@ -202,6 +202,34 @@ test('result: сохраняется, уходит в окно и в n8n; пов
   assert.equal((await call('POST', `/1c/tasks/${ids.taskA}/result`, { ok: 'yes' })).status, 400);
 });
 
+test('result модуля: код и тело ответа, как у HTTP-сервиса, и итог погашения', async () => {
+  const id = addTask(ids.baseA, ids.orgA, { user: false });
+  const r = await call('GET', '/1c/tasks?wait=0');
+  assert.ok(r.body.tasks.some(t => t.id === id));
+  const res = await call('POST', `/1c/tasks/${id}/result`, {
+    ok: true, document_id: 'ao1', message: 'Отчёт погашен',
+    http_status: 409, answer: { settled: true, message: 'Уже погашен' },
+    settled: true, rko: '0000-000003', pko: '', shortage: '12.5', extra: 'не сохраняется',
+  });
+  assert.equal(res.status, 200);
+  const row = taskRow(id).result;
+  assert.equal(row.http_status, 409);
+  assert.deepEqual(row.answer, { settled: true, message: 'Уже погашен' });
+  assert.equal(row.settled, true);
+  assert.equal(row.rko, '0000-000003');
+  assert.equal(row.pko, undefined);
+  assert.equal(row.shortage, 12.5);
+  assert.equal(row.extra, undefined);
+
+  // Текстом — как тело HTTP-сервиса, BOM убирается; плохой код не сохраняется.
+  const id2 = addTask(ids.baseA, ids.orgA, { user: false });
+  await call('GET', '/1c/tasks?wait=0');
+  await call('POST', `/1c/tasks/${id2}/result`, { ok: true, http_status: 'abc', answer: '\uFEFFid 4f8c403b' });
+  const row2 = taskRow(id2).result;
+  assert.equal(row2.http_status, undefined);
+  assert.equal(row2.answer, 'id 4f8c403b');
+});
+
 test('tasks: задание для новой сборки старой не выдаётся; сборка ниже MIN_BUILD_1C — 426', async () => {
   const id = addTask(ids.baseA, ids.orgA, { minBuild: '1.0.10', user: false });
   const r = await call('GET', '/1c/tasks?wait=0');
@@ -764,4 +792,28 @@ test('сравнение сборок', () => {
   assert.equal(compareBuild('1.0.10', '1.0.9'), 1);
   assert.equal(compareBuild('1.2', '1.2.0'), 0);
   assert.equal(compareBuild('', '1'), -1);
+  // Сборка с датой и буквами (модуль Яры): разделитель — любые нецифровые знаки.
+  assert.equal(compareBuild('2026-12-18-b2', '2026.12.18.2'), 0);
+  assert.equal(compareBuild('2026-12-18-b2', '2026-12-18-b10'), -1);
+  assert.equal(compareBuild('2026-12-19-b1', '2026-12-18-b9'), 1);
+  assert.equal(compareBuild('2026-12-18-b2', '1.0.12'), 1);
+  assert.equal(admin(`SELECT onec_build_parts('2026-12-18-b2')::text`), '{2026,12,18,2}');
+  assert.equal(admin(`SELECT onec_build_parts('1.0.10')::text`), '{1,0,10}');
+});
+
+test('tasks: сборка с датой сравнивается по числам', async () => {
+  const fit = addTask(ids.baseA, ids.orgA, { minBuild: '2026.12.18.2', user: false });
+  const later = addTask(ids.baseA, ids.orgA, { minBuild: '2026-12-19', user: false });
+  const before = mod.build;
+  mod.build = '2026-12-18-b2';
+  try {
+    const r = await call('GET', '/1c/tasks?wait=0');
+    const got = r.body.tasks.map(t => t.id);
+    assert.ok(got.includes(fit));
+    assert.ok(!got.includes(later));
+    for (const id of got) await call('POST', `/1c/tasks/${id}/result`, { ok: true });
+    admin(`UPDATE "1c_tasks" SET status = 'cancelled' WHERE id = ${later}`);
+  } finally {
+    mod.build = before;
+  }
 });

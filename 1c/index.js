@@ -14,6 +14,7 @@ const q = require('./queue');
 const { createActive } = require('./active');
 const { createDispatcher } = require('./dispatcher');
 const { HttpError, err, send, readJson, rateLimiter } = require('./http');
+const { answerBody } = require('./answer');
 
 const CHANNEL = '1c_tasks';
 const POLL_SECONDS = 60;          // обычный ритм модуля между циклами
@@ -350,6 +351,27 @@ function createGateway(opts = {}) {
     });
   }
 
+  // Ответ модуля в форме HTTP-сервиса (18.12.2026): код и тело, которые вернул бы II_Purchases
+  // на тот же запрос. По ним «Адаптер записи в 1С» отдаёт старым узлам n8n тот же ответ, что и у
+  // баз на http. Плюс итог погашения авансового отчёта. Чего модуль не прислал — того в result нет.
+  function moduleAnswer(body) {
+    const out = {};
+    const code = Number(body.http_status);
+    if (Number.isInteger(code) && code >= 100 && code <= 599) out.http_status = code;
+    if (body.answer !== undefined && body.answer !== null) {
+      out.answer = typeof body.answer === 'object'
+        ? answerBody(body.answer, JSON.stringify(body.answer))
+        : answerBody(null, String(body.answer));
+    }
+    if (typeof body.settled === 'boolean') out.settled = body.settled;
+    for (const k of ['rko', 'pko']) {
+      if (body[k] !== undefined && body[k] !== null && body[k] !== '') out[k] = String(body[k]).slice(0, 100);
+    }
+    const shortage = Number(body.shortage);
+    if (body.shortage !== undefined && body.shortage !== null && Number.isFinite(shortage)) out.shortage = shortage;
+    return out;
+  }
+
   async function routeResult(req, res, taskId) {
     const body = await readJson(req, BODY_MAX);
     const { base, instance } = await auth(req);
@@ -364,6 +386,7 @@ function createGateway(opts = {}) {
       build: String(body.build || '').slice(0, 40) || null,
       created: body.created && typeof body.created === 'object' ? body.created : null,
       transport: 'module',
+      ...moduleAnswer(body),
     };
     const out = await q.saveResult(db, { taskId, baseId: base.id, takenBy: instance.id, result });
     if (out.notFound) throw new HttpError(404, { error: 'task_not_found' });

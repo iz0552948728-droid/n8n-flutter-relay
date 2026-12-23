@@ -107,4 +107,4 @@ function answerBody(oneC, text) {
   return String(text || '').replace(/^\uFEFF/, '').slice(0, BODY_MAX);
 }
 
-module.exports = { parse1cAnswer, humanText };
+module.exports = { parse1cAnswer, humanText, answerBody };
