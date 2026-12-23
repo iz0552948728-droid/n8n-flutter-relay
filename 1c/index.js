@@ -15,6 +15,7 @@ const { createActive } = require('./active');
 const { createDispatcher } = require('./dispatcher');
 const { HttpError, err, send, readJson, rateLimiter } = require('./http');
 const { answerBody } = require('./answer');
+const sync = require('./sync');
 
 const CHANNEL = '1c_tasks';
 const POLL_SECONDS = 60;          // обычный ритм модуля между циклами
@@ -295,7 +296,7 @@ function createGateway(opts = {}) {
       state: base.state,
       transport: base.transport,
       orgs,
-      sync: [],                      // выгрузка справочников — со второго этапа
+      sync: await sync.helloSync(db, base.id, body.checks),   // полные выгрузки справочников (этап 2)
       poll_seconds: POLL_SECONDS,
       active: await isActive(base.id),
       update_required: Boolean(minBuild && q.compareBuild(moduleBuild, minBuild) < 0),
@@ -396,10 +397,15 @@ function createGateway(opts = {}) {
     send(res, 200, { ignored: Boolean(out.ignored), next_seq: nextSeq });
   }
 
+  // Порция справочника (этап 2, 1c/sync.js). Пауза и переезд выгрузке не мешают: копия
+  // справочников остаётся свежей, задания по-прежнему ждут в очереди.
   async function routeSync(req, res) {
-    await readJson(req, 8 * BODY_MAX);
-    await auth(req);
-    throw new HttpError(501, { error: 'not_implemented', message: 'выгрузка справочников — со второго этапа' });
+    const body = await readJson(req, BODY_MAX);
+    const { base, instance } = await auth(req);
+    const out = await sync.acceptPart(db, base.id, body);
+    if (out.done) log(`sync: base ${base.id}, ${body.object} — полная выгрузка готова`);
+    const nextSeq = await issueSeq(db, instance.id);
+    send(res, 200, { accepted: out.accepted, removed: out.removed, next_seq: nextSeq });
   }
 
   // POST /1c/n8n/wait {task_id, timeout}: n8n ждёт, пока задание закончится и обработчик
