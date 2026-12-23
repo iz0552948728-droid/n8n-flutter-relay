@@ -296,7 +296,11 @@ function createGateway(opts = {}) {
       state: base.state,
       transport: base.transport,
       orgs,
-      sync: await sync.helloSync(db, base.id, body.checks),   // полные выгрузки справочников (этап 2)
+      sync: await sync.helloSync(db, base.id, body.checks).catch((e) => {
+        // Нет 008_sync.sql или сбой сверки — hello всё равно отвечает: задания важнее копии.
+        log(`hello sync: base ${base.id}:`, e.message);
+        return [];
+      }),
       poll_seconds: POLL_SECONDS,
       active: await isActive(base.id),
       update_required: Boolean(minBuild && q.compareBuild(moduleBuild, minBuild) < 0),
