@@ -86,7 +86,8 @@ function parse1cAnswer({ status = 0, text = '', netError = '' }) {
   else message = status ? `1С вернула ошибку HTTP ${status} без текста` : 'Ответ 1С пустой';
 
   const idMatch = rawMessage.match(/\bid\s+([0-9a-f-]{36})/i);
-  const numMatch = rawMessage.match(/\bnumber\s+([^\s;,]+)/i);
+  // Номер — слово после «number» с цифрой: «number результат не создан» номером не считаем.
+  const numMatch = rawMessage.match(/\bnumber\s+([^\s;,]*\d[^\s;,]*)/i);
   return {
     unreachable: false,
     ok,

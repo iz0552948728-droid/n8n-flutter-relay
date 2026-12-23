@@ -21,10 +21,14 @@ const CONTRACTORS_PATH = 'hs/Contractors/Contractors_Loading';
 // create_contractor — контрагент без документа: payload { cp } или сам cp, режим new;
 // advance_settle    — погашение авансового отчёта: payload { action: 'advance_settle', … } как есть,
 //                     успех — 200 с settled: true или 409 (уже погашен).
+// action            — чтение и служебные действия II_Purchases (check, contracts, receipt_contracts,
+//                     month_status, close_month, …): payload { action, … } как есть. Задание выполнено,
+//                     если 1С ответила кодом ниже 400; смысл ответа разбирает n8n по http_status и answer.
 const ENDPOINTS = {
   post_document: 'hs/Purchases/Purchases_Loading',
   create_contractor: CONTRACTORS_PATH,
   advance_settle: 'hs/Purchases/Purchases_Loading',
+  action: 'hs/Purchases/Purchases_Loading',
 };
 
 function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = fetch }) {
@@ -163,6 +167,12 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
         : String(b.message || '').trim() || a.message;
       return { ok, message };
     }
+    if (kind === 'action') {
+      const b = a.body && typeof a.body === 'object' ? a.body : {};
+      const ok = a.status >= 200 && a.status < 400;
+      const text = String(b.message ?? b.Message ?? '').trim();
+      return { ok, message: ok ? (text || 'Ответ 1С получен') : (text || a.message) };
+    }
     if (kind === 'create_contractor') {
       const ok = a.ok && Boolean(a.document_id);
       if (ok && prep.cp) {
@@ -190,7 +200,10 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
         let prep;
         if (task.kind === 'post_document') prep = await prepareDocuments(publication, task.payload);
         else if (task.kind === 'create_contractor') prep = prepareContractor(task.payload);
-        else prep = { payload: task.payload, created: null };
+        else if (task.kind === 'action' && !(task.payload && typeof task.payload === 'object'
+          && !Array.isArray(task.payload) && String(task.payload.action || '').trim())) {
+          prep = { fail: { message: 'Задание action без поля action в payload', detail: 'диспетчер http' }, created: null };
+        } else prep = { payload: task.payload, created: null };
         if (prep.done) { await finish(task, prep.done); continue; }
         if (prep.unreachable) { await postpone(task, prep.unreachable); break; }
         if (prep.fail) {
