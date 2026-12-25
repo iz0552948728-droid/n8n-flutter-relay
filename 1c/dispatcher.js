@@ -1,5 +1,6 @@
-// Диспетчер http (переходный): задания баз с transport = 'http' выполняет сам relay,
-// вызывая HTTP-сервис базы так же, как сейчас узел «Post to 1C» в n8n.
+// Диспетчер http: задания баз с transport = 'http' выполняет сам relay, вызывая HTTP-сервис
+// базы (публикацию) так же, как раньше узел «Post to 1C» в n8n. С 009 — и баз hybrid (файловая
+// базовая), пока их модуль молчит: база закрыта, а публикация открывает её сама.
 //
 // HTTP_1C_URL      — то же, что $vars.SERVER_1C_URL в n8n
 // HTTP_1C_USER     — учётка «1C n8n»
@@ -59,7 +60,7 @@ function readTarget(payload) {
   return { path: 'hs/' + path + (parts.length ? '?' + parts.join('&') : '') };
 }
 
-function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = fetch }) {
+function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = fetch, hybridSilentS = 150 }) {
   const base1c = String(url || '').replace(/\/+$/, '');
   const auth = 'Basic ' + Buffer.from(`${user || ''}:${password || ''}`).toString('base64');
   const busy = new Set();
@@ -270,9 +271,16 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
 
   async function tick() {
     try {
+      // hybrid (009): модуль молчит дольше hybridSilentS (база закрыта) — задания идут по http.
+      // Модуль снова на связи — база выпадает из списка на следующем такте; одно задание двоим
+      // не выдаётся (FOR UPDATE SKIP LOCKED).
       const r = await db.query(
         `SELECT id, publication FROM "1c_bases"
-          WHERE transport = 'http' AND state = 'active' AND COALESCE(publication, '') <> ''`);
+          WHERE state = 'active' AND COALESCE(publication, '') <> ''
+            AND (transport = 'http'
+                 OR (transport = 'hybrid'
+                     AND (last_seen IS NULL OR last_seen < localtimestamp - make_interval(secs => $1::int))))`,
+        [Math.round(hybridSilentS)]);
       httpBases = new Map(r.rows.map(b => [Number(b.id), b.publication]));
       httpBases.forEach((pub, id) => { runBase(id, pub); });
     } catch (e) {

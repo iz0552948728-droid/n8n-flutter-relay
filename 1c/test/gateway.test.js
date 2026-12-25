@@ -803,6 +803,93 @@ test('диспетчер http: payroll — тело как есть в Payrolls_
   gw._dispatcher.stop();
 });
 
+test('hybrid: модуль на связи — задания ему, молчит — диспетчер по публикации', async () => {
+  admin(`UPDATE "1c_bases" SET publication = 'pubA', transport = 'hybrid', last_seen = now() WHERE id = ${ids.baseA}`);
+  assert.equal(admin(`SELECT transport FROM "1c_bases" WHERE id = ${ids.baseA}`), 'hybrid');
+  oneCCalls.length = 0;
+  gw._dispatcher.start();
+  const a = addTask(ids.baseA, ids.orgA, { user: false });
+  await sleep(400);
+  assert.equal(taskRow(a).status, 'new', 'модуль на связи — диспетчер не трогает');
+  const r = await call('GET', '/1c/tasks?wait=0');
+  assert.ok(r.body.tasks.some(t => t.id === a), 'модуль hybrid получает задания');
+  await call('POST', `/1c/tasks/${a}/result`, { ok: true, document_id: 'd1', message: 'ok' });
+  assert.equal(taskRow(a).result.transport, 'module');
+
+  // База закрыта: модуль молчит дольше порога — задание уходит в публикацию.
+  admin(`UPDATE "1c_bases" SET last_seen = now() - interval '10 minutes' WHERE id = ${ids.baseA}`);
+  oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"успешно создан; id 22222222-2222-3333-4444-555555555555 number 5"}' };
+  const b = addTask(ids.baseA, ids.orgA, { user: false });
+  gw._dispatcher.wake(ids.baseA);
+  const done = await waitStatus(b);
+  gw._dispatcher.stop();
+  assert.equal(done.status, 'done', JSON.stringify(done.result));
+  assert.equal(done.result.transport, 'http');
+  assert.equal(oneCCalls.at(-1).path, '/pubA/hs/Purchases/Purchases_Loading');
+  admin(`UPDATE "1c_bases" SET publication = NULL, transport = 'module', last_seen = now() WHERE id = ${ids.baseA}`);
+});
+
+test('тип базы: модуль сообщает — связь по типу и уведомление; закреплённая не меняется; карточка', async () => {
+  admin(`UPDATE "1c_bases" SET publication = 'pubA' WHERE id = ${ids.baseA}`);
+  pushed.length = 0;
+  const before = Number(admin(`SELECT count(*) FROM "User_notifications"`));
+  // Файловая базовая с публикацией → hybrid.
+  let h = await call('POST', '/1c/hello', { build: mod.build, file_mode: true, edition: 'base', orgs: [] });
+  assert.equal(h.status, 200);
+  assert.equal(h.body.transport, 'hybrid');
+  const b = JSON.parse(admin(`SELECT row_to_json(b) FROM "1c_bases" b WHERE id = ${ids.baseA}`));
+  assert.equal(b.db_mode, 'file_base');
+  assert.equal(b.db_mode_source, 'module');
+  assert.equal(b.edition, 'base');
+  assert.equal(admin(`SELECT "1C_db_mode" || ':' || "1C_single_user" FROM "My Organizations" WHERE "ID" = ${ids.orgA}`), 'file_base:true');
+  assert.ok(Number(admin(`SELECT count(*) FROM "User_notifications"`)) > before, 'уведомление решающим');
+  assert.match(admin(`SELECT user_message FROM "User_notifications" ORDER BY id DESC LIMIT 1`), /файловая базовая.*Связь теперь: модуль, а без него публикация/);
+  // Тот же тип ещё раз — без уведомления.
+  const mid = Number(admin(`SELECT count(*) FROM "User_notifications"`));
+  h = await call('POST', '/1c/hello', { build: mod.build, file_mode: true, edition: 'base', orgs: [] });
+  assert.equal(Number(admin(`SELECT count(*) FROM "User_notifications"`)), mid);
+  // Файловая без редакции — тип не выводится, ничего не меняется.
+  h = await call('POST', '/1c/hello', { build: mod.build, file_mode: true, orgs: [] });
+  assert.equal(h.body.transport, 'hybrid');
+
+  // Закреплено вручную: тип меняется, связь — нет, в уведомлении расхождение.
+  admin(`UPDATE "1c_bases" SET transport = 'module', transport_pinned = true WHERE id = ${ids.baseA}`);
+  h = await call('POST', '/1c/hello', { build: mod.build, file_mode: true, edition: 'prof', orgs: [] });
+  assert.equal(h.body.transport, 'module');
+  assert.equal(admin(`SELECT db_mode FROM "1c_bases" WHERE id = ${ids.baseA}`), 'file_prof');
+  assert.match(admin(`SELECT user_message FROM "User_notifications" ORDER BY id DESC LIMIT 1`), /закреплена вручную: модуль, по типу базы нужна: публикация/);
+  // Снять закрепление — связь сразу по типу.
+  admin(`UPDATE "1c_bases" SET transport_pinned = false WHERE id = ${ids.baseA}`);
+  assert.equal(admin(`SELECT transport FROM "1c_bases" WHERE id = ${ids.baseA}`), 'http');
+
+  // Карточка: тип поменяли — база и связь за ним, флаг однопользовательской — по типу.
+  admin(`UPDATE "My Organizations" SET "1C_db_mode" = 'server' WHERE "ID" = ${ids.orgA}`);
+  assert.equal(admin(`SELECT db_mode || ':' || db_mode_source || ':' || transport FROM "1c_bases" WHERE id = ${ids.baseA}`), 'server:card:module');
+  assert.equal(admin(`SELECT "1C_single_user" FROM "My Organizations" WHERE "ID" = ${ids.orgA}`), 'f');
+  // Без публикации — только модуль, какой бы ни был тип.
+  admin(`UPDATE "My Organizations" SET "1C_db_mode" = 'file_base' WHERE "ID" = ${ids.orgA}`);
+  assert.equal(admin(`SELECT transport FROM "1c_bases" WHERE id = ${ids.baseA}`), 'hybrid');
+  admin(`UPDATE "1c_bases" SET publication = NULL WHERE id = ${ids.baseA}`);
+  assert.equal(admin(`SELECT transport FROM "1c_bases" WHERE id = ${ids.baseA}`), 'module');
+
+  admin(`UPDATE "1c_bases" SET db_mode = NULL, db_mode_source = NULL, edition = NULL, transport = 'module' WHERE id = ${ids.baseA}`);
+  admin(`UPDATE "My Organizations" SET "1C_db_mode" = NULL, "1C_single_user" = false WHERE base_id = ${ids.baseA}`);
+});
+
+test('диспетчер http: «база занята» — не отказ, задание ждёт', async () => {
+  oneCReply = { status: 500, body: 'Превышено допустимое количество пользователей информационной базы' };
+  gw._dispatcher.start();
+  const id = addTask(ids.baseH, ids.orgH, { user: false });
+  gw._dispatcher.wake(ids.baseH);
+  for (let i = 0; i < 50 && !(taskRow(id).result && taskRow(id).result.unreachable); i++) await sleep(100);
+  gw._dispatcher.stop();
+  const row = taskRow(id);
+  assert.equal(row.status, 'new');
+  assert.equal(row.result.unreachable, 1);
+  assert.match(row.result.message, /база занята/);
+  admin(`UPDATE "1c_tasks" SET status = 'cancelled' WHERE id = ${id}`);
+});
+
 test('разбор ответа 1С: номер — только слово с цифрой', () => {
   assert.equal(parse1cAnswer({ status: 200, text: '{"message":"; id 11111111-2222-3333-4444-555555555555 number 0001-17 Успешно"}' }).number, '0001-17');
   assert.equal(parse1cAnswer({ status: 200, text: '{"message":"; id 00000000-0000-0000-0000-000000000000 number результат не создан Ошибка"}' }).number, null);

@@ -23,6 +23,9 @@ const WAIT_MAX_S = 25;            // дольше держать GET /1c/tasks �
 const RECHECK_MS = 10000;         // во время ожидания перепроверять очередь (если NOTIFY потерялся)
 const BODY_MAX = 1024 * 1024;
 const OURS_SILENT_MIN = 5;
+// hybrid (009): модуль молчит дольше — задания базы выполняет диспетчер http. Модуль файловой базы
+// при неактивной базе опрашивает шлюз раз в минуту, поэтому порог с запасом.
+const HYBRID_SILENT_S = 150;
 const NOTIFY_GIVE_UP = 10;        // столько раз n8n отказал по одному результату — больше не шлём
 const N8N_WAIT_MAX_S = 55;
 
@@ -151,6 +154,7 @@ function createGateway(opts = {}) {
   const dispatcher = createDispatcher(db, {
     url: env.HTTP_1C_URL, user: env.HTTP_1C_USER, password: env.HTTP_1C_PASSWORD,
     onResult, log, fetchImpl: opts.dispatcherFetch || fetchImpl,
+    hybridSilentS: Number(env.HYBRID_SILENT_S) > 0 ? Number(env.HYBRID_SILENT_S) : HYBRID_SILENT_S,
   });
 
   const listener = opts.noListen ? { connected: () => true, stop: async () => {} } : db.listen(CHANNEL, payload => {
@@ -216,7 +220,7 @@ function createGateway(opts = {}) {
   // Общий порог MIN_BUILD_1C: модуль старше него не получает ни одного задания (426), поэтому
   // ждут все задания в очереди. Задания со своим min_build посчитала база (onec_app_status).
   function withMinBuild(x, queued) {
-    if (!minBuild || x.transport !== 'module' || !x.module_build) return x;
+    if (!minBuild || !['module', 'hybrid'].includes(x.transport) || !x.module_build) return x;
     if (q.compareBuild(x.module_build, minBuild) >= 0) return x;
     const needs = x.needs_build && q.compareBuild(x.needs_build, minBuild) > 0 ? x.needs_build : minBuild;
     return { ...x, needs_build: needs, build_waiting: Math.max(Number(x.build_waiting) || 0, Number(queued) || 0) };
@@ -278,6 +282,29 @@ function createGateway(opts = {}) {
       [base.id, moduleBuild, body.platform ? String(body.platform).slice(0, 40) : null,
         typeof body.file_mode === 'boolean' ? body.file_mode : null]);
 
+    // Тип базы (009): файловая и редакция (base | prof) → тип и связь. Расходится с карточкой —
+    // связь меняется, решающим по базе — уведомление. Без 009 — hello отвечает как раньше.
+    let transport = base.transport;
+    const edition = ['base', 'prof'].includes(String(body.edition || '').toLowerCase())
+      ? String(body.edition).toLowerCase() : null;
+    try {
+      if (edition) await db.query(`UPDATE "1c_bases" SET edition = $2 WHERE id = $1`, [base.id, edition]);
+      const fm = typeof body.file_mode === 'boolean' ? body.file_mode : null;
+      if (fm !== null) {
+        const r = await db.query(`SELECT "1c_base_mode_report"($1, $2, $3) AS out`, [base.id, fm, edition]);
+        const out = (r.rows[0] && r.rows[0].out) || {};
+        if (out.transport) transport = out.transport;
+        if (out.changed) {
+          log(`hello: base ${base.id}: тип ${out.db_mode}, связь ${out.was_transport} → ${out.transport}`);
+          for (const uid of Array.isArray(out.recipients) ? out.recipients : []) {
+            sendToUserId(uid, { type: 'trigger!', user_id: uid });
+          }
+        }
+      }
+    } catch (e) {
+      log(`hello mode: base ${base.id}:`, e.message);
+    }
+
     // Организации базы 1С ↔ наши организации этой базы: по ИНН (и КПП, если оба есть).
     const ours = await db.query(
       `SELECT "ID" AS org_id, "INN_ORG" AS inn, "KPP_ORG" AS kpp
@@ -294,7 +321,7 @@ function createGateway(opts = {}) {
     const nextSeq = await issueSeq(db, instance.id);
     send(res, 200, {
       state: base.state,
-      transport: base.transport,
+      transport,
       orgs,
       sync: await sync.helloSync(db, base.id, body.checks).catch((e) => {
         // Нет 008_sync.sql или сбой сверки — hello всё равно отвечает: задания важнее копии.
@@ -323,8 +350,9 @@ function createGateway(opts = {}) {
     let tasks = [];
     const wasActive = await isActive(base.id);
     for (;;) {
-      // База ещё на http: задания выполняет диспетчер, модулю — пусто.
-      if (base.transport === 'module') {
+      // База на http: задания выполняет диспетчер, модулю — пусто. hybrid — модулю, пока он
+      // на связи (диспетчер берёт их, только когда модуль молчит, см. dispatcher.js).
+      if (base.transport === 'module' || base.transport === 'hybrid') {
         tasks = await q.takeTasks(db, { baseId: base.id, limit, build, takenBy: instance.id });
       }
       if (tasks.length || closed || stopped) break;

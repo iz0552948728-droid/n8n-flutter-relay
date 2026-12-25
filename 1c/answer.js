@@ -36,6 +36,11 @@ function humanText(raw) {
     .trim();
 }
 
+// Файловая база занята (25.12.2026): базовая версия однопользовательская — пока в ней работает
+// бухгалтер, публикация её не откроет. Это не отказ: задание ждёт 1, 2, 4 … 30 минут.
+// Тексты платформы; точный ответ публикации подтвердит Яра — тогда сузить.
+const BUSY = /превышено\s+(?:допустимое\s+|максимальное\s+)?количество\s+(?:пользовател|соединени|сеанс)|информационная\s+база\s+(?:заблокирована|занята|уже\s+используется)|файл\s+базы\s+данных\s+уже\s+используется|база\s+используется\s+в\s+монопольном\s+режиме/i;
+
 function parse1cAnswer({ status = 0, text = '', netError = '' }) {
   const oneC = netError ? null : unwrap(text);
   const rawMessage = String(
@@ -47,6 +52,7 @@ function parse1cAnswer({ status = 0, text = '', netError = '' }) {
   let unreachableCode = '';
   if ([502, 503, 504].includes(status)) unreachableCode = String(status);
   else if (netError) unreachableCode = 'нет связи';
+  else if (status >= 400 && BUSY.test(String(rawMessage || text || ''))) unreachableCode = 'база занята';
 
   if (unreachableCode) {
     return {
