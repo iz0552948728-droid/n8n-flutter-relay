@@ -40,6 +40,13 @@ const ENDPOINTS = {
 const READ_PATH = /^(Employees|Payrolls|Payroll)(\/[A-Za-z0-9-]{1,64})?$/;
 const READ_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,31}$/;
 
+// post_document из шагов: массив из нескольких документов (поступление и авансовый отчёт) или с действием
+// (погашение авансового отчёта). Писатели n8n шлют один документ массивом из одного — это не шаги.
+function isStepsPayload(kind, payload) {
+  return kind === 'post_document' && Array.isArray(payload)
+    && (payload.length > 1 || payload.some((s) => s && typeof s === 'object' && String(s.action || '').trim()));
+}
+
 // Задание read → адрес GET без публикации: hs/<path>?<query>. Неверное — { fail }.
 function readTarget(payload) {
   const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
@@ -95,7 +102,8 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
 
   // 1С не ответила: задание обратно в очередь с паузой 1, 2, 4 … 30 минут.
   // Это не отказ и не попытка: попытки считает только истечение аренды.
-  async function postpone(task, answer) {
+  // keep — что сохранить до повтора (выполненные шаги задания из шагов).
+  async function postpone(task, answer, keep = {}) {
     const n = Number((task.result && task.result.unreachable) || 0) + 1;
     const minutes = Math.min(BACKOFF_MAX_MIN, 2 ** (n - 1));
     await db.query(
@@ -104,7 +112,7 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
               available_at = now() + make_interval(mins => $2::int),
               result = $3
         WHERE id = $1 AND status = 'taken'`,
-      [task.id, minutes, { unreachable: n, message: answer.message, detail: answer.detail }],
+      [task.id, minutes, { unreachable: n, message: answer.message, detail: answer.detail, ...keep }],
     );
     log(`dispatcher: base ${task.base_id} task ${task.id}: 1С не ответила (${answer.detail}), повтор через ${minutes} мин`);
   }
@@ -215,6 +223,62 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
     return { ok: a.ok, message: a.message };
   }
 
+  // Задание из шагов («чек одним заданием», 25.12.2026): post_document, payload — массив по порядку:
+  // документы (поступление, авансовый отчёт) и действие { action: 'advance_settle', … }. Модуль (b7+)
+  // выполняет шаги одной транзакцией; публикация так не умеет — шаги идут отдельными вызовами по
+  // порядку, первый отказ останавливает задание (без отката: так же писала цепочка Paul's 1).
+  // 1С не ответила посреди шагов — выполненные сохраняются в result.steps и при повторе пропускаются.
+  // → { result } | { unreachable, keep }
+  async function runSteps(task, publication) {
+    const list = task.payload;
+    const before = new Map();
+    for (const st of (task.result && Array.isArray(task.result.steps) ? task.result.steps : [])) {
+      if (st && st.ok) before.set(Number(st.step), st);
+    }
+    const steps = [];
+    const created = { contractors: [] };
+    const fail = (n, label, message, a, extra = {}) => ({ result: {
+      ok: false, transport: 'http', failed_step: n, steps, created,
+      message: `Шаг ${n} (${label}): ${message}`,
+      detail: (a && a.detail) || extra.detail || '',
+      http_status: a ? a.status : undefined, answer: a ? a.body : undefined, answer_raw: a ? a.raw : undefined,
+    } });
+    for (let i = 0; i < list.length; i++) {
+      const n = i + 1;
+      const s = list[i];
+      if (before.has(n)) { steps.push(before.get(n)); continue; }
+      if (!s || typeof s !== 'object' || Array.isArray(s)) return fail(n, 'пустой шаг', 'нет документа', null);
+      const action = String(s.action || '').trim();
+      if (action) {
+        if (action !== 'advance_settle') return fail(n, action, `действие «${action}» в задании из шагов не поддерживается`, null);
+        const a = parse1cAnswer(await call(publication, ENDPOINTS.advance_settle, s));
+        if (a.unreachable) return { unreachable: a, keep: { steps } };
+        const o = outcome('advance_settle', a, null);
+        const b = a.body && typeof a.body === 'object' ? a.body : {};
+        steps.push({ step: n, action, ok: o.ok, settled: o.ok, rko: b.rko || null, pko: b.pko || null,
+          shortage: b.shortage ?? null, message: o.message, http_status: a.status });
+        if (!o.ok) return fail(n, 'погашение', o.message, a);
+        continue;
+      }
+      const label = String(s.doc || 'документ');
+      const prep = await prepareDocuments(publication, [s]);
+      created.contractors.push(...((prep.created && prep.created.contractors) || []));
+      if (prep.unreachable) return { unreachable: prep.unreachable, keep: { steps } };
+      if (prep.fail) return fail(n, label, prep.fail.message, null, prep.fail);
+      const a = parse1cAnswer(await call(publication, ENDPOINTS.post_document, prep.payload));
+      if (a.unreachable) return { unreachable: a, keep: { steps } };
+      steps.push({ step: n, doc: label, ok: a.ok, document_id: a.document_id, number: a.number,
+        posted: a.ok, message: a.message, http_status: a.status });
+      if (!a.ok) return fail(n, label, a.message, a);
+    }
+    const first = steps[0] || {};
+    return { result: {
+      ok: true, transport: 'http', steps, created,
+      document_id: first.document_id || null, number: first.number || null, posted: true,
+      message: 'Записан в 1С', http_status: 200, answer: { steps },
+    } };
+  }
+
   async function runBase(baseId, publication) {
     if (busy.has(baseId) || stopped) return;
     busy.add(baseId);
@@ -226,6 +290,12 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
         if (!ENDPOINTS[task.kind]) {
           await finish(task, { ok: false, transport: 'http',
             message: `Задание вида «${task.kind}» выполняет только модуль 1С`, detail: 'диспетчер http' });
+          continue;
+        }
+        if (isStepsPayload(task.kind, task.payload)) {
+          const r = await runSteps(task, publication);
+          if (r.unreachable) { await postpone(task, r.unreachable, r.keep); break; }
+          await finish(task, r.result);
           continue;
         }
         let prep;
@@ -307,4 +377,4 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
   };
 }
 
-module.exports = { createDispatcher, ENDPOINTS };
+module.exports = { createDispatcher, ENDPOINTS, isStepsPayload };

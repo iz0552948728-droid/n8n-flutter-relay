@@ -53,7 +53,9 @@ test.before(async () => {
   });
   oneC = await listen(async (req, res) => {
     oneCCalls.push({ path: req.url, method: req.method, auth: req.headers.authorization, body: await readBody(req) });
-    const reply = req.url.includes('Contractors_Loading') ? contractorReply : oneCReply;
+    const body = oneCCalls[oneCCalls.length - 1].body;
+    const pick = req.url.includes('Contractors_Loading') ? contractorReply : oneCReply;
+    const reply = typeof pick === 'function' ? pick(req, body) : pick;
     res.writeHead(reply.status, { 'Content-Type': 'application/json' });
     res.end(reply.body);
   });
@@ -729,6 +731,72 @@ test('диспетчер http: advance_settle — 200 settled и 409 успех,
   assert.equal(c.status, 'failed');
   assert.equal(c.result.message, 'Не хватает наличных: 150,00');
   gw._dispatcher.stop();
+});
+
+test('диспетчер http: задание из шагов (чек одним заданием) — по шагам, отказ останавливает, обрыв — повтор с места', async () => {
+  oneCCalls.length = 0;
+  gw._dispatcher.start();
+  const ao = '66666666-2222-3333-4444-555555555555';
+  const steps = [
+    { doc: 'ПоступлениеТоваровУслуг', id: '77777777-2222-3333-4444-555555555555', number: '5', contractorid: '98e00757-f878-11f1-aa4c-345a60698421' },
+    { doc: 'АвансовыйОтчет', id: ao, number: '' },
+    { action: 'advance_settle', ao_id: ao, mode: 'cash', topup: '84.01' },
+  ];
+  const ok = (id, n) => ({ status: 200, body: JSON.stringify({ response: 200, error: false, message: `Документ успешно создан; id ${id} number ${n}` }) });
+  oneCReply = (req, body) => {
+    const b = JSON.parse(body);
+    if (!Array.isArray(b)) return { status: 200, body: '{"settled":true,"rko":{"number":"31"},"shortage":0}' };
+    return b[0].doc === 'АвансовыйОтчет' ? ok(ao, 'АО-9') : ok(steps[0].id, '0005');
+  };
+  const a = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'post_document', payload: steps }));
+  assert.equal(a.status, 'done', JSON.stringify(a.result));
+  assert.equal(oneCCalls.length, 3);
+  assert.equal(JSON.parse(oneCCalls[1].body)[0].doc, 'АвансовыйОтчет');
+  assert.deepEqual(JSON.parse(oneCCalls[2].body), steps[2]);
+  assert.equal(a.result.document_id, steps[0].id);
+  assert.deepEqual(a.result.steps.map((x) => x.ok), [true, true, true]);
+  assert.equal(a.result.steps[1].number, 'АО-9');
+  assert.equal(a.result.steps[2].rko.number, '31');
+
+  // Отказ второго шага: третий не вызывается, номер шага в тексте.
+  oneCCalls.length = 0;
+  oneCReply = (req, body) => {
+    const b = JSON.parse(body);
+    if (Array.isArray(b) && b[0].doc === 'АвансовыйОтчет') {
+      return { status: 200, body: JSON.stringify({ response: 400, error: true, message: 'результат не создан Ошибка: не указано подотчётное лицо' }) };
+    }
+    return ok(steps[0].id, '0005');
+  };
+  const f = await waitStatus(addTask(ids.baseH, ids.orgH, { kind: 'post_document', payload: steps }));
+  assert.equal(f.status, 'failed');
+  assert.equal(f.result.failed_step, 2);
+  assert.match(f.result.message, /^Шаг 2 \(АвансовыйОтчет\): .*подотчётное лицо/);
+  assert.equal(oneCCalls.length, 2);
+
+  // 1С не ответила на погашении: задание отложено, выполненные шаги сохранены; повтор — только погашение.
+  oneCCalls.length = 0;
+  let settleDown = true;
+  oneCReply = (req, body) => {
+    const b = JSON.parse(body);
+    if (!Array.isArray(b)) return settleDown ? { status: 503, body: '<html>busy</html>' } : { status: 409, body: '{"settled":true,"rko":{"number":"31"}}' };
+    return b[0].doc === 'АвансовыйОтчет' ? ok(ao, 'АО-9') : ok(steps[0].id, '0005');
+  };
+  const id = addTask(ids.baseH, ids.orgH, { kind: 'post_document', payload: steps });
+  for (let i = 0; i < 100 && oneCCalls.length < 3; i++) await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 200));
+  const mid = JSON.parse(admin(`SELECT row_to_json(t) FROM (SELECT status, result FROM "1c_tasks" WHERE id = ${id}) t`));
+  assert.equal(mid.status, 'new');
+  assert.deepEqual(mid.result.steps.map((x) => x.step), [1, 2]);
+  settleDown = false;
+  oneCCalls.length = 0;
+  admin(`UPDATE "1c_tasks" SET available_at = now() WHERE id = ${id}`);
+  const r = await waitStatus(id);
+  assert.equal(r.status, 'done', JSON.stringify(r.result));
+  assert.equal(oneCCalls.length, 1);
+  assert.equal(JSON.parse(oneCCalls[0].body).action, 'advance_settle');
+  assert.deepEqual(r.result.steps.map((x) => x.step), [1, 2, 3]);
+  gw._dispatcher.stop();
+  oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"Документ успешно создан; id 11111111-2222-3333-4444-555555555555 number 0001-17"}' };
 });
 
 test('диспетчер http: action — тело как есть, успех по коду ниже 400, без action отказ', async () => {
