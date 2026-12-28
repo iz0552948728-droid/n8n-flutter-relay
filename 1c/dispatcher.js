@@ -330,6 +330,7 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
           answer_raw: a.raw,
           http_status: a.status,   // код и тело ответа 1С — для «Адаптера записи в 1С» в n8n
           answer: a.body,
+          ...(a.code ? { code: a.code } : {}),  // причина отказа от 1С (b12)
         });
       }
     } catch (e) {

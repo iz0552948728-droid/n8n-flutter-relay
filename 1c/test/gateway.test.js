@@ -944,6 +944,34 @@ test('тип базы: модуль сообщает — связь по тип�
   admin(`UPDATE "My Organizations" SET "1C_db_mode" = NULL, "1C_single_user" = false WHERE base_id = ${ids.baseA}`);
 });
 
+test('ответ 1С b12: base_busy, duplicate, тексты занятой базы до b12', () => {
+  const busy = parse1cAnswer({ status: 503, text: JSON.stringify({ message: 'База занята', code: 'base_busy' }) });
+  assert.equal(busy.unreachable, true);
+  assert.match(busy.message, /база занята/);
+  // code: base_busy без 503 — тоже ожидание
+  assert.equal(parse1cAnswer({ status: 422, text: '{"message":"x","code":"base_busy"}' }).unreachable, true);
+  // a5: 422 «Ограничение базовой версии»
+  const a5 = parse1cAnswer({ status: 422, text: '{"message":"Ограничение базовой версии. Базовая версия не поддерживает одновременную работу нескольких пользователей."}' });
+  assert.equal(a5.unreachable, true);
+  // платформа: 500 простым текстом
+  assert.equal(parse1cAnswer({ status: 500, text: 'Ошибка при выполнении файловой операции' }).unreachable, true);
+  // duplicate — успех с id документа
+  const dup = parse1cAnswer({ status: 409, text: JSON.stringify({ message: 'Документ уже есть', code: 'duplicate',
+    document_id: '11111111-2222-3333-4444-555555555555', number: '0001-17' }) });
+  assert.equal(dup.ok, true);
+  assert.equal(dup.unreachable, false);
+  assert.equal(dup.document_id, '11111111-2222-3333-4444-555555555555');
+  assert.equal(dup.number, '0001-17');
+  assert.equal(dup.code, 'duplicate');
+  // period_closed — отказ, code сохраняется
+  const pc = parse1cAnswer({ status: 422, text: '{"message":"Ошибка: период закрыт","code":"period_closed"}' });
+  assert.equal(pc.ok, false);
+  assert.equal(pc.unreachable, false);
+  assert.equal(pc.code, 'period_closed');
+  // неизвестный code не берём
+  assert.equal(parse1cAnswer({ status: 422, text: '{"message":"Ошибка","code":"whatever"}' }).code, '');
+});
+
 test('диспетчер http: «база занята» — не отказ, задание ждёт', async () => {
   oneCReply = { status: 500, body: 'Превышено допустимое количество пользователей информационной базы' };
   gw._dispatcher.start();
