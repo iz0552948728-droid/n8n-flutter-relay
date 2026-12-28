@@ -38,8 +38,20 @@ function humanText(raw) {
 
 // Файловая база занята (25.12.2026): базовая версия однопользовательская — пока в ней работает
 // бухгалтер, публикация её не откроет. Это не отказ: задание ждёт 1, 2, 4 … 30 минут.
-// Тексты платформы; точный ответ публикации подтвердит Яра — тогда сузить.
-const BUSY = /превышено\s+(?:допустимое\s+|максимальное\s+)?количество\s+(?:пользовател|соединени|сеанс)|информационная\s+база\s+(?:заблокирована|занята|уже\s+используется)|файл\s+базы\s+данных\s+уже\s+используется|база\s+используется\s+в\s+монопольном\s+режиме/i;
+// 28.12.2026 (записка Яры о b12): с b12 публикация отвечает 503 и code: base_busy. До b12:
+//   — a5 (RI, ipB): 422 «Ограничение базовой версии. Базовая версия не поддерживает одновременную
+//     работу нескольких пользователей»;
+//   — платформа до нашего кода, первый запрос после запуска веб-сервера в занятую базу: 500 простым
+//     текстом «Ошибка при выполнении файловой операции». Такой запрос можно повторить.
+const BUSY = /превышено\s+(?:допустимое\s+|максимальное\s+)?количество\s+(?:пользовател|соединени|сеанс)|информационная\s+база\s+(?:заблокирована|занята|уже\s+используется)|файл\s+базы\s+данных\s+уже\s+используется|база\s+используется\s+в\s+монопольном\s+режиме|ограничение\s+базовой\s+версии|ошибка\s+при\s+выполнении\s+файловой\s+операции/i;
+
+// Причина отказа от 1С (b12): duplicate, period_closed, contractor, changed_in_1c, fill, base_busy.
+// Поле есть в ответе, только когда причина одна из этих; иначе ''.
+const CODES = new Set(['duplicate', 'period_closed', 'contractor', 'changed_in_1c', 'fill', 'base_busy']);
+function answerCode(oneC) {
+  const c = oneC && typeof oneC.code === 'string' ? oneC.code.trim().toLowerCase() : '';
+  return CODES.has(c) ? c : '';
+}
 
 function parse1cAnswer({ status = 0, text = '', netError = '' }) {
   const oneC = netError ? null : unwrap(text);
@@ -49,8 +61,10 @@ function parse1cAnswer({ status = 0, text = '', netError = '' }) {
 
   // netError — запрос не дошёл или ответ не пришёл (fetch бросил исключение, таймаут).
   // Отказ 1С всегда приходит ответом с кодом, поэтому любая сетевая ошибка — «не ответила».
+  const code = answerCode(oneC);
   let unreachableCode = '';
-  if ([502, 503, 504].includes(status)) unreachableCode = String(status);
+  if (code === 'base_busy') unreachableCode = 'база занята';
+  else if ([502, 503, 504].includes(status)) unreachableCode = String(status);
   else if (netError) unreachableCode = 'нет связи';
   else if (status >= 400 && BUSY.test(String(rawMessage || text || ''))) unreachableCode = 'база занята';
 
@@ -65,6 +79,26 @@ function parse1cAnswer({ status = 0, text = '', netError = '' }) {
       raw: rawMessage.slice(0, 2000),
       status,
       body: null,
+      code,
+    };
+  }
+
+  // Документ уже был в 1С (b12, code: duplicate) — это успех, а не отказ.
+  if (code === 'duplicate') {
+    const idDup = String(rawMessage).match(/\bid\s+([0-9a-f-]{36})/i);
+    const docId = (oneC && typeof oneC.document_id === 'string' && oneC.document_id) || (idDup && idDup[1]) || null;
+    const numDup = (oneC && oneC.number != null && String(oneC.number)) || null;
+    return {
+      unreachable: false,
+      ok: true,
+      message: 'Документ уже был в 1С',
+      detail: status ? `HTTP ${status}, code duplicate` : 'code duplicate',
+      document_id: docId && !/^0{8}-/.test(docId) ? docId : null,
+      number: numDup,
+      raw: rawMessage.slice(0, 2000),
+      status,
+      body: answerBody(oneC, text),
+      code,
     };
   }
 
@@ -104,6 +138,7 @@ function parse1cAnswer({ status = 0, text = '', netError = '' }) {
     raw: rawMessage.slice(0, 2000),
     status,
     body: answerBody(oneC, text),
+    code,
   };
 }
 

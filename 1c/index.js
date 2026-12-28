@@ -391,6 +391,9 @@ function createGateway(opts = {}) {
     const out = {};
     const code = Number(body.http_status);
     if (Number.isInteger(code) && code >= 100 && code <= 599) out.http_status = code;
+    // Причина отказа (b12): duplicate, period_closed, contractor, changed_in_1c, fill, base_busy.
+    const reason = typeof body.code === 'string' ? body.code.trim().toLowerCase() : '';
+    if (/^[a-z_]{1,40}$/.test(reason)) out.code = reason;
     if (body.answer !== undefined && body.answer !== null) {
       out.answer = typeof body.answer === 'object'
         ? answerBody(body.answer, JSON.stringify(body.answer))
@@ -507,7 +510,8 @@ function createGateway(opts = {}) {
       const r = await db.query(
         `SELECT id, title, hosting, (last_seen < now() - make_interval(mins => ${OURS_SILENT_MIN})) AS silent
            FROM "1c_bases"
-          WHERE hosting = 'ours' AND transport = 'module' AND state = 'active' AND last_seen IS NOT NULL`);
+          WHERE hosting = 'ours' AND transport = 'module' AND state = 'active' AND last_seen IS NOT NULL
+            AND file_mode IS NOT TRUE`);  // файловая база на связи, только пока открыта 1С (28.12.2026)
       for (const b of r.rows) {
         if (b.silent && !silent.has(b.id)) { silent.add(b.id); alert({ kind: 'silent', base: b }); }
         if (!b.silent) silent.delete(b.id);
