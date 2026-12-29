@@ -682,12 +682,55 @@ test('диспетчер http: в результате код и тело отв
   assert.equal(row.result.http_status, 200);
   assert.deepEqual(row.result.answer, { response: 200, error: false, message: '; id 44444444-2222-3333-4444-555555555555 number 5 Успешно' });
 
-  oneCReply = { status: 409, body: 'Документ уже существует' };
+  // 409 у документа — «уже был в 1С», успех (записка Яры о b12): в теле error: true, code может не быть
+  oneCReply = { status: 409, body: '{"response":409,"error":true,"message":"Часть платежей уже была в базе"}' };
   const dup = addTask(ids.baseH, ids.orgH);
   const r2 = await waitStatus(dup);
-  assert.equal(r2.status, 'failed');
+  assert.equal(r2.status, 'done', JSON.stringify(r2.result));
+  assert.equal(r2.result.message, 'Документ уже был в 1С');
   assert.equal(r2.result.http_status, 409);
-  assert.equal(r2.result.answer, 'Документ уже существует');
+  assert.equal(r2.result.answer.error, true);
+
+  // у action 409 — отказ (закрытие месяца уже идёт)
+  oneCReply = { status: 409, body: '{"response":409,"error":true,"message":"Закрытие уже идёт"}' };
+  const act = addTask(ids.baseH, ids.orgH, { kind: 'action', payload: { action: 'close_month', month: '2026-11' } });
+  const r3 = await waitStatus(act);
+  assert.equal(r3.status, 'failed');
+  assert.equal(r3.result.http_status, 409);
+  gw._dispatcher.stop();
+});
+
+test('диспетчер http: requested_id нового контрагента — в created.contractors, повтор в пачке — requested_ids', async () => {
+  contractorReply = { status: 200, body: '{"response":200,"error":false,"message":"; id 98e00757-f878-11f1-aa4c-345a60698421 inn 7814146280 результат создан Успешно "}' };
+  oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"; id 22222222-2222-3333-4444-555555555555 number 18 Успешно"}' };
+  oneCCalls.length = 0;
+  gw._dispatcher.start();
+  const cp = (id) => ({ mode: 'new', id, name: 'Ромашка', name_full: 'ООО «Ромашка»', inn: '7814146280', kpp: '781401001' });
+  const r1 = '8f4db934-9de9-53f4-9515-863cbe699e06';
+  const r2 = '9f4db934-9de9-53f4-9515-863cbe699e07';
+  const id = addTask(ids.baseH, ids.orgH, { payload: [{ doc: 'a', cp: cp(r1.toUpperCase()) }, { doc: 'b', cp: cp(r2) }] });
+  const row = await waitStatus(id);
+  assert.equal(row.status, 'done', JSON.stringify(row.result));
+  assert.equal(row.result.created.contractors.length, 1);
+  const c = row.result.created.contractors[0];
+  assert.equal(c.id, '98e00757-f878-11f1-aa4c-345a60698421');
+  assert.equal(c.requested_id, r1);
+  assert.deepEqual(c.requested_ids, [r1, r2]);
+  assert.equal(JSON.parse(oneCCalls[0].body)[0].id, '');            // в 1С id по-прежнему не передаём
+  // два документа — задание из шагов: контрагент заводится один раз, документы идут по одному
+  assert.equal(oneCCalls.filter((x) => /Contractors_Loading/.test(x.path)).length, 1);
+  const sent = oneCCalls.filter((x) => /Purchases_Loading/.test(x.path)).map((x) => JSON.parse(x.body)[0]);
+  assert.deepEqual(sent.map((d) => d.contractorid), [c.id, c.id]);
+
+  const one = addTask(ids.baseH, ids.orgH, { kind: 'create_contractor', payload: { cp: cp(r1) } });
+  const r = await waitStatus(one);
+  assert.equal(r.status, 'done');
+  assert.equal(r.result.created.contractors[0].requested_id, r1);
+  assert.equal(r.result.created.contractors[0].requested_ids, undefined);
+
+  // без id или не GUID — поля нет
+  const none = addTask(ids.baseH, ids.orgH, { kind: 'create_contractor', payload: { cp: cp('abc') } });
+  assert.equal((await waitStatus(none)).result.created.contractors[0].requested_id, undefined);
   gw._dispatcher.stop();
 });
 

@@ -132,10 +132,12 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
   // Новый контрагент заводится вызовом Contractors_Loading: 1С ищет его по ИНН+КПП,
   // ИНН или наименованию, а не найдя — создаёт. Повтор задания найдёт того же.
   // → { payload, created } | { fail, created } | { unreachable }
-  async function prepareDocuments(publication, payload) {
+  // shared — общий учёт на всё задание из шагов: один контрагент в поступлении и авансовом отчёте
+  // заводится один раз, а его id из обоих шагов попадают в requested_ids.
+  async function prepareDocuments(publication, payload, shared = null) {
     const docs = Array.isArray(payload) ? payload : [payload];
-    const created = { contractors: [] };
-    const known = new Map();      // ключ реквизитов → id, если в пакете один контрагент дважды
+    const state = shared || { created: { contractors: [] }, known: new Map() };
+    const { created, known } = state;   // known: ключ реквизитов → запись created, если в пакете один контрагент дважды
     const out = [];
     for (const doc of docs) {
       if (!doc || typeof doc !== 'object' || !doc.cp) { out.push(doc); continue; }
@@ -154,19 +156,19 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
           detail: 'диспетчер http' }, created };
       }
       const key = [cp.inn, cp.kpp, cp.inn ? '' : cp.name_full.toLowerCase()].join('|');
-      let id = known.get(key);
-      if (!id) {
+      let entry = known.get(key);
+      if (!entry) {
         const a = parse1cAnswer(await call(publication, CONTRACTORS_PATH, contractorsLoadingBody(cp)));
         if (a.unreachable) return { unreachable: a };
         if (!a.ok || !a.document_id) {
           return { fail: { message: 'Контрагент не заведён в 1С: ' + a.message, detail: a.detail,
             answer_raw: a.raw }, created };
         }
-        id = a.document_id;
-        known.set(key, id);
-        created.contractors.push({ id, inn: cp.inn, kpp: cp.kpp, name: cp.name_full,
-          action: /найден/i.test(a.raw) ? 'found' : 'created' });
-      }
+        entry = createdEntry(a, cp);
+        known.set(key, entry);
+        created.contractors.push(entry);
+      } else addRequested(entry, cp.requested_id);
+      const id = entry.id;
       out.push({
         ...rest,
         contractorid: id,
@@ -176,6 +178,32 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
       });
     }
     return { payload: Array.isArray(payload) ? out : out[0], created };
+  }
+
+  // Запись created.contractors в форме модуля b12: requested_id — id, присланный в cp
+  // (один контрагент под разными id — все в requested_ids). По http 1С заводит карточку со своим id,
+  // поэтому action 'created' здесь не означает, что id и requested_id совпадают.
+  function createdEntry(a, cp) {
+    const entry = { id: a.document_id, inn: cp.inn, kpp: cp.kpp, name: cp.name_full,
+      action: /найден/i.test(a.raw) ? 'found' : 'created' };
+    addRequested(entry, cp.requested_id);
+    return entry;
+  }
+  function addRequested(entry, rid) {
+    if (!rid) return;
+    if (!entry.requested_id) { entry.requested_id = rid; return; }
+    const all = entry.requested_ids || [entry.requested_id];
+    if (!all.includes(rid)) all.push(rid);
+    if (all.length > 1) entry.requested_ids = all;
+  }
+
+  // Документ уже был в 1С (b12, записка Яры 28.12): публикация отвечает 409, когда повтор нашёл
+  // записанный документ или в выписке часть платежей уже была. Для post_document (и шагов чека)
+  // это успех, и проверяется до остальных условий: в теле 409 стоит error: true даже при успехе.
+  // У action 409 — отказ (закрытие месяца уже идёт), поэтому только для документов.
+  function asDocument(a) {
+    if (a.ok || a.status !== 409) return a;
+    return { ...a, ok: true, message: 'Документ уже был в 1С' };
   }
 
   // Задание create_contractor: тело Contractors_Loading из cp.
@@ -214,10 +242,7 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
     }
     if (kind === 'create_contractor') {
       const ok = a.ok && Boolean(a.document_id);
-      if (ok && prep.cp) {
-        prep.created.contractors.push({ id: a.document_id, inn: prep.cp.inn, kpp: prep.cp.kpp, name: prep.cp.name_full,
-          action: /найден/i.test(a.raw) ? 'found' : 'created' });
-      }
+      if (ok && prep.cp) prep.created.contractors.push(createdEntry(a, prep.cp));
       return { ok, message: ok ? 'Контрагент записан в 1С' : 'Контрагент не заведён в 1С: ' + a.message };
     }
     return { ok: a.ok, message: a.message };
@@ -236,7 +261,8 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
       if (st && st.ok) before.set(Number(st.step), st);
     }
     const steps = [];
-    const created = { contractors: [] };
+    const shared = { created: { contractors: [] }, known: new Map() };
+    const { created } = shared;
     const fail = (n, label, message, a, extra = {}) => ({ result: {
       ok: false, transport: 'http', failed_step: n, steps, created,
       message: `Шаг ${n} (${label}): ${message}`,
@@ -261,11 +287,10 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
         continue;
       }
       const label = String(s.doc || 'документ');
-      const prep = await prepareDocuments(publication, [s]);
-      created.contractors.push(...((prep.created && prep.created.contractors) || []));
+      const prep = await prepareDocuments(publication, [s], shared);
       if (prep.unreachable) return { unreachable: prep.unreachable, keep: { steps } };
       if (prep.fail) return fail(n, label, prep.fail.message, null, prep.fail);
-      const a = parse1cAnswer(await call(publication, ENDPOINTS.post_document, prep.payload));
+      const a = asDocument(parse1cAnswer(await call(publication, ENDPOINTS.post_document, prep.payload)));
       if (a.unreachable) return { unreachable: a, keep: { steps } };
       steps.push({ step: n, doc: label, ok: a.ok, document_id: a.document_id, number: a.number,
         posted: a.ok, message: a.message, http_status: a.status });
@@ -315,7 +340,8 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
           continue;
         }
         const resp = await call(publication, prep.path || ENDPOINTS[task.kind], prep.payload);
-        const a = parse1cAnswer(resp);
+        const parsed = parse1cAnswer(resp);
+        const a = task.kind === 'post_document' ? asDocument(parsed) : parsed;
         if (a.unreachable) { await postpone(task, a); break; }  // база лежит — остальные подождут
         const o = outcome(task.kind, a, prep);
         await finish(task, {
