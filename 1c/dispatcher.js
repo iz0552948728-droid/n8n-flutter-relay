@@ -11,7 +11,7 @@
 // Старый сервис флага post не знает и проводит документ сам.
 const { takeTasks } = require('./queue');
 const { parse1cAnswer } = require('./answer');
-const { normalizeCp, contractorsLoadingBody, CpError } = require('./contractor');
+const { normalizeCp, contractorsLoadingBody, CpError, GUID } = require('./contractor');
 
 const TICK_MS = 5000;
 const CALL_TIMEOUT_MS = 60000;
@@ -42,6 +42,16 @@ const READ_KEY = /^[A-Za-z_][A-Za-z0-9_]{0,31}$/;
 
 // post_document из шагов: массив из нескольких документов (поступление и авансовый отчёт) или с действием
 // (погашение авансового отчёта). Писатели n8n шлют один документ массивом из одного — это не шаги.
+// Все contractorid документа — в шапке и в строках (у авансового отчёта контрагент в Transcript).
+function eachContractorRef(value, fn) {
+  if (Array.isArray(value)) { value.forEach((v) => eachContractorRef(v, fn)); return; }
+  if (!value || typeof value !== 'object') return;
+  for (const [k, v] of Object.entries(value)) {
+    if (k === 'contractorid' && typeof v === 'string') fn(value, v);
+    else if (k !== 'cp' && v && typeof v === 'object') eachContractorRef(v, fn);
+  }
+}
+
 function isStepsPayload(kind, payload) {
   return kind === 'post_document' && Array.isArray(payload)
     && (payload.length > 1 || payload.some((s) => s && typeof s === 'object' && String(s.action || '').trim()));
@@ -177,7 +187,37 @@ function createDispatcher(db, { url, user, password, onResult, log, fetchImpl = 
         KPP_CP: rest.KPP_CP || cp.kpp,
       });
     }
-    return { payload: Array.isArray(payload) ? out : out[0], created };
+    const ready = structuredClone(out);   // подстановка не трогает payload задания
+    await remapContractors(ready, created);
+    return { payload: Array.isArray(payload) ? ready : ready[0], created };
+  }
+
+  // 29.12.2026: временный id нового контрагента (cp.id, его же n8n ставит в contractorid и в строки
+  // авансового отчёта) → настоящий. По http 1С заводит карточку со своим id, поэтому подставляем:
+  // из этого задания (created) и из прошлых ("1c_cp_map", 010_cp_apply.sql). Остальные id — как есть.
+  async function remapContractors(docs, created) {
+    const map = new Map();
+    for (const e of created.contractors) {
+      for (const r of [e.requested_id, ...(e.requested_ids || [])]) if (r && e.id) map.set(r, String(e.id).toLowerCase());
+    }
+    const want = new Set();
+    eachContractorRef(docs, (_, v) => {
+      const id = v.trim().toLowerCase();
+      if (GUID.test(id) && !map.has(id)) want.add(id);
+    });
+    if (want.size) {
+      try {
+        const r = await db.query(
+          `SELECT requested_id::text AS rid, cp_id::text AS id FROM "1c_cp_map" WHERE requested_id = ANY($1::uuid[])`, [[...want]]);
+        for (const x of r.rows) map.set(x.rid, x.id);
+      } catch (e) {
+        if (e.code !== '42P01') throw e;   // таблицы ещё нет (010 не выполнен)
+      }
+    }
+    eachContractorRef(docs, (obj, v) => {
+      const id = map.get(v.trim().toLowerCase());
+      if (id) obj.contractorid = id;
+    });
   }
 
   // Запись created.contractors в форме модуля b12: requested_id — id, присланный в cp

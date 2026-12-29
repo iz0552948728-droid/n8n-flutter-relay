@@ -762,6 +762,34 @@ test('010: настоящий id нового контрагента — в Coun
   gw._dispatcher.stop();
 });
 
+test('диспетчер http: временный id нового контрагента в строках авансового отчёта — настоящий, и из "1c_cp_map"', async () => {
+  const real = '7a000000-0000-4000-8000-000000000002';
+  contractorReply = { status: 200, body: `{"response":200,"error":false,"message":"; id ${real} inn 7814146282 результат создан Успешно "}` };
+  oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"; id 44444444-2222-3333-4444-555555555555 number 20 Успешно"}' };
+  oneCCalls.length = 0;
+  gw._dispatcher.start();
+  const rid = 'a1000000-0000-5000-8000-000000000002';
+  const other = '98e00757-f878-11f1-aa4c-345a60698421';
+  const ao = (cid) => ({ doc: 'АвансовыйОтчет', id: '55555555-0000-4000-8000-000000000001',
+    Transcript: [{ ts: 'ОплатаПоставщикам', contractorid: cid }, { ts: 'Прочее', contractorid: other }] });
+  const id = addTask(ids.baseH, ids.orgH, { payload: [
+    { doc: 'Поступление', contractorid: rid, cp: { mode: 'new', id: rid, name: 'Василёк', name_full: 'ООО «Василёк»', inn: '7814146282', kpp: '781401001' } },
+    ao(rid)] });
+  const row = await waitStatus(id);
+  assert.equal(row.status, 'done', JSON.stringify(row.result));
+  const sent = oneCCalls.filter((x) => /Purchases_Loading/.test(x.path)).map((x) => JSON.parse(x.body)[0]);
+  assert.equal(sent[0].contractorid, real);
+  assert.deepEqual(sent[1].Transcript.map((r) => r.contractorid), [real, other]);
+  assert.equal(admin(`SELECT payload -> 1 -> 'Transcript' -> 0 ->> 'contractorid' FROM "1c_tasks" WHERE id = ${id}`), rid);
+  // отдельное задание позже (старая цепочка: отчёт после поступления) — id из "1c_cp_map"
+  oneCCalls.length = 0;
+  const r2 = await waitStatus(addTask(ids.baseH, ids.orgH, { payload: ao(rid.toUpperCase()) }));
+  assert.equal(r2.status, 'done', JSON.stringify(r2.result));
+  const b2 = JSON.parse(oneCCalls[0].body);
+  assert.equal((Array.isArray(b2) ? b2[0] : b2).Transcript[0].contractorid, real);
+  gw._dispatcher.stop();
+});
+
 test('диспетчер http: create_contractor — Contractors_Loading, id контрагента в document_id', async () => {
   contractorReply = { status: 200, body: '{"response":200,"error":false,"message":"; id 98e00757-f878-11f1-aa4c-345a60698421 inn 7814146280 результат создан Успешно "}' };
   oneCCalls.length = 0;
