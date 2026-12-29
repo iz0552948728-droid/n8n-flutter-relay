@@ -28,8 +28,12 @@ function normalizeCp(cp) {
   }
   if (mode !== 'new') throw new CpError(`Неизвестный режим контрагента «${mode}»: нужен existing или new`);
 
+  // 29.12.2026 (b12): id, присланный n8n для нового контрагента, — requested_id в created.contractors:
+  // по нему находят запись и ставят в документ её настоящий id. Не GUID — не передаём.
+  const requested = String(cp.id || '').trim().toLowerCase();
   const out = {
     mode,
+    requested_id: GUID.test(requested) ? requested : '',
     name: text(cp.name || cp.name_full, 150),
     name_full: text(cp.name_full || cp.name),
     inn: digits(cp.inn),
