@@ -734,6 +734,34 @@ test('диспетчер http: requested_id нового контрагента 
   gw._dispatcher.stop();
 });
 
+test('010: настоящий id нового контрагента — в CounterParties, Results и счета, и в строки, записанные позже', async () => {
+  const real = '7a000000-0000-4000-8000-000000000001';
+  contractorReply = { status: 200, body: `{"response":200,"error":false,"message":"; id ${real} inn 7814146281 найден Успешно "}` };
+  oneCReply = { status: 200, body: '{"response":200,"error":false,"message":"; id 33333333-2222-3333-4444-555555555555 number 19 Успешно"}' };
+  gw._dispatcher.start();
+  const rid = 'a1000000-0000-5000-8000-000000000001';
+  const before = Number(admin(`INSERT INTO "Results"("ORG_ID", "RAW_ID", status, "CP_ID") VALUES (${ids.orgH}, 9101, 1, '${rid}') RETURNING "Result_ID"`));
+  admin(`INSERT INTO "CounterParty_accounts"("ORG_ID", "CP_ID", "BankAccount", "BIC") VALUES (${ids.orgH}, '${rid}', '40702810000000000009', '044525000')`);
+  const id = addTask(ids.baseH, ids.orgH, { payload: [{ doc: 'a', contractorid: rid,
+    cp: { mode: 'new', id: rid, name: 'Лютик', name_full: 'ООО «Лютик»', inn: '7814146281', kpp: '781401001',
+          account: '40702810000000000001', bik: '044525225' } }] });
+  const row = await waitStatus(id);
+  assert.equal(row.status, 'done', JSON.stringify(row.result));
+  assert.equal(row.result.created.contractors[0].action, 'found');
+  assert.equal(admin(`SELECT cp_id || ' ' || task_id FROM "1c_cp_map" WHERE requested_id = '${rid}'`), `${real} ${id}`);
+  assert.equal(admin(`SELECT "CP_ID" FROM "Results" WHERE "Result_ID" = ${before}`), real);
+  assert.equal(admin(`SELECT "INN_CP" || ' ' || "KPP_CP" || ' ' || ("ORG_ID" @> ARRAY['${ids.orgH}']) FROM "CounterParties" WHERE "ID" = '${real}'`), '7814146281 781401001 true');
+  assert.equal(admin(`SELECT count(*) FROM "CounterParty_accounts" WHERE "CP_ID" = '${rid}'`), '0');
+  assert.equal(admin(`SELECT string_agg("BankAccount", ',' ORDER BY "BankAccount") FROM "CounterParty_accounts" WHERE "CP_ID" = '${real}'`),
+    '40702810000000000001,40702810000000000009');
+  // n8n дождался ответа и пишет строку уже после него — триггер ставит настоящий id
+  const after = Number(admin(`INSERT INTO "Results"("ORG_ID", "RAW_ID", status, "CP_ID") VALUES (${ids.orgH}, 9102, 2, '${rid}') RETURNING "Result_ID"`));
+  assert.equal(admin(`SELECT "CP_ID" FROM "Results" WHERE "Result_ID" = ${after}`), real);
+  // повтор подстановки ничего не ломает
+  assert.equal(admin(`SELECT "1c_cp_apply"(${id})`), '1');
+  gw._dispatcher.stop();
+});
+
 test('диспетчер http: create_contractor — Contractors_Loading, id контрагента в document_id', async () => {
   contractorReply = { status: 200, body: '{"response":200,"error":false,"message":"; id 98e00757-f878-11f1-aa4c-345a60698421 inn 7814146280 результат создан Успешно "}' };
   oneCCalls.length = 0;
