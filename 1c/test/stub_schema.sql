@@ -33,7 +33,19 @@ CREATE TABLE "Results" (
   status smallint DEFAULT 1,
   "ORG_ID" integer,
   "RAW_ID" integer,
-  error_text text
+  error_text text,
+  "CP_ID" uuid
+);
+-- 29.12.2026: счета контрагентов (010_cp_apply.sql переносит их на настоящий id).
+CREATE TABLE "CounterParty_accounts" (
+  "ID" serial PRIMARY KEY,
+  "ORG_ID" int NOT NULL,
+  "CP_ID" uuid NOT NULL,
+  "BankAccount" text NOT NULL,
+  "BIC" text NOT NULL,
+  source text,
+  last_seen_at timestamp,
+  UNIQUE ("ORG_ID", "CP_ID", "BankAccount", "BIC")
 );
 
 -- 17.12.2026: решение по тревоге (005_decisions.sql) — роли, уведомления, проверка токена.
